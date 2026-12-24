@@ -18,6 +18,12 @@ import tempfile
 from typing import Any, Callable
 
 from core import CACHE_DIR, SUBPROCESS_FLAGS, ensure_ffmpeg_in_path
+from core.cancellation import (
+    OperationCancelled,
+    check_cancelled,
+    get_active_controller,
+    wait_proc_cancellable,
+)
 from core.audio_analyzer import (
     analyze_action_peaks,
     analyze_mic_silences,
@@ -206,8 +212,11 @@ def analyze_video_for_rough_cut(
     progress_callback: Callable[[float, str], None] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Run or load cached multi-track audio & Whisper word-timestamp analysis for rough cut."""
+    ctrl = get_active_controller()
+    check_cancelled("rough_cut", ctrl)
     resolved_video = video_path.resolve()
     probe = probe_media(resolved_video)
+    check_cancelled("rough_cut", ctrl)
     track_info = detect_audio_tracks(
         resolved_video,
         probe["ses_akislari"],
@@ -242,9 +251,13 @@ def analyze_video_for_rough_cut(
         progress_callback(0.08, "extracting_audio")
 
     ffmpeg_bin, _ = ensure_ffmpeg_in_path()
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        mic_wav = Path(tmp_dir) / "mic_16k.wav"
-        game_wav = Path(tmp_dir) / "game_16k.wav"
+    work_dir = Path(tempfile.mkdtemp(prefix="kliptakt_rc_"))
+    if ctrl is not None:
+        ctrl.register_temp_dir(str(work_dir))
+    try:
+        mic_wav = work_dir / "mic_16k.wav"
+        game_wav = work_dir / "game_16k.wav"
+        err_log = work_dir / "ffmpeg_err.log"
 
         if mic_idx == game_idx:
             cmd = [
@@ -265,8 +278,6 @@ def analyze_video_for_rough_cut(
                 "1",
                 str(mic_wav),
             ]
-            subprocess.run(cmd, check=True, creationflags=SUBPROCESS_FLAGS)
-            shutil.copyfile(mic_wav, game_wav)
         else:
             cmd = [
                 ffmpeg_bin,
@@ -296,8 +307,31 @@ def analyze_video_for_rough_cut(
                 "1",
                 str(game_wav),
             ]
-            subprocess.run(cmd, check=True, creationflags=SUBPROCESS_FLAGS)
 
+        check_cancelled("rough_cut_extract", ctrl)
+        with open(err_log, "wb") as ef:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=ef,
+                creationflags=SUBPROCESS_FLAGS,
+            )
+            if ctrl is not None:
+                ctrl.register_proc(proc)
+            try:
+                ret = wait_proc_cancellable(proc, stage="rough_cut_extract", controller=ctrl)
+            except OperationCancelled:
+                raise
+            finally:
+                if ctrl is not None:
+                    ctrl.unregister_proc(proc)
+        if ret != 0:
+            err_tail = err_log.read_text(encoding="utf-8", errors="replace")[-1200:]
+            raise RuntimeError(f"FFmpeg rough cut extraction failed (exit {ret}):\n{err_tail}")
+        if mic_idx == game_idx:
+            shutil.copyfile(mic_wav, game_wav)
+
+        check_cancelled("rough_cut", ctrl)
         if progress_callback is not None:
             progress_callback(0.20, "analyzing_peaks")
 
@@ -305,7 +339,9 @@ def analyze_video_for_rough_cut(
         game_array, game_sr = load_wav_as_numpy(game_wav)
 
         silences = analyze_mic_silences(mic_array, mic_sr, min_silence_sec=0.30)
+        check_cancelled("rough_cut", ctrl)
         game_energy = analyze_action_peaks(game_array, game_sr)
+        check_cancelled("rough_cut", ctrl)
 
         if progress_callback is not None:
             progress_callback(0.26, "transcribing")
@@ -323,6 +359,12 @@ def analyze_video_for_rough_cut(
             initial_prompt=initial_prompt,
             progress_callback=_on_whisper_progress,
         )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if ctrl is not None and not work_dir.exists():
+            ctrl.unregister_temp_dir(str(work_dir))
+
+    check_cancelled("rough_cut", ctrl)
 
     analysis_data: dict[str, Any] = {
         "video_adi": resolved_video.name,
@@ -358,6 +400,7 @@ def build_rough_cut_plan(
     drop_zones: list[tuple[float, float, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Generate rough cut clip list and markers from cached analysis JSON in <1 second."""
+    check_cancelled("rough_cut")
     base_prof = CUT_PROFILES.get(profile_key, CUT_PROFILES["relaxed"])
     overrides = custom_params or {}
 
@@ -425,6 +468,7 @@ def build_rough_cut_plan(
         target.append((sel_start, sel_end))
 
     for z_start, z_end in keep_zones:
+        check_cancelled("rough_cut")
         z_words = [
             w for w in clean_words if z_start <= 0.5 * (w["baslangic"] + w["bitis"]) <= z_end
         ]

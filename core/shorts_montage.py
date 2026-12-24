@@ -10,11 +10,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import subprocess
+import threading
 from typing import Any, Callable
 
 import numpy as np
 
 from core import SUBPROCESS_FLAGS, ensure_ffmpeg_in_path
+from core.cancellation import (
+    OperationCancelled,
+    check_cancelled,
+    get_active_controller,
+    wait_proc_cancellable,
+)
 from core.transcriber import TranscriptResult, WordTimestamp, format_hh_mm_ss
 
 _MONTAGE_TEMPLATES: dict[str, dict[str, str]] = {
@@ -192,11 +199,50 @@ def inspect_candidate_visual(
         "rgb24",
         "pipe:1",
     ]
-    res = subprocess.run(cmd, capture_output=True, creationflags=SUBPROCESS_FLAGS)
-    if res.returncode != 0 or len(res.stdout) < frame_size:
+    ctrl = get_active_controller()
+    check_cancelled("shorts_montage", ctrl)
+    chunks: list[bytes] = []
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=SUBPROCESS_FLAGS,
+    )
+    if ctrl is not None:
+        ctrl.register_proc(proc)
+
+    def _drain_stdout() -> None:
+        assert proc.stdout is not None
+        while True:
+            buf = proc.stdout.read(frame_size * 4)
+            if not buf:
+                break
+            chunks.append(buf)
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+    try:
+        ret = wait_proc_cancellable(
+            proc,
+            timeout_sec=60,
+            stage="shorts_montage",
+            controller=ctrl,
+        )
+    except OperationCancelled:
+        reader.join(timeout=1.0)
+        raise
+    except subprocess.TimeoutExpired:
+        reader.join(timeout=1.0)
+        return None, "unknown"
+    finally:
+        if ctrl is not None:
+            ctrl.unregister_proc(proc)
+    reader.join(timeout=2.0)
+
+    raw = b"".join(chunks)
+    if ret != 0 or len(raw) < frame_size:
         return None, "unknown"
 
-    raw = res.stdout
     n_frames = len(raw) // frame_size
     frames = [
         np.frombuffer(raw[i * frame_size : (i + 1) * frame_size], dtype=np.uint8).reshape(
@@ -531,6 +577,7 @@ def build_montage_sequences(
     total_cands = max(1, len(top_candidates))
 
     for idx, ev in enumerate(top_candidates):
+        check_cancelled("shorts_montage")
         p_sec = ev["peak_sec"]
         t_kill: float | None = None
         veh_type = "unknown"
@@ -810,11 +857,73 @@ def build_short_nle_plan(
     video_path: Path,
     clip: Any,
     tracks: dict[str, Any],
+    reframe_shots: list[Any] | None = None,
+    facecam_layout: Any | None = None,
 ) -> dict[str, Any]:
-    """Build a single-clip plan dict compatible with DaVinci FCPXML & Premiere XMEML exporters."""
-    s_sec = float(clip.start_sec)
-    e_sec = float(clip.end_sec)
+    """Build a plan dict compatible with DaVinci FCPXML & Premiere XMEML exporters.
+    - When `facecam_layout` is provided (`split_facecam` mode), attaches 2-layer V1+V2 metadata.
+    - When `reframe_shots` are provided (`podcast` mode), emits one sub-clip per camera cut.
+    """
+    base_s = float(clip.start_sec)
+    base_e = float(clip.end_sec)
     title = str(getattr(clip, "title", "") or "Short")
+
+    if facecam_layout is not None:
+        clips = [
+            {
+                "klip_no": 1,
+                "start_sec": base_s,
+                "end_sec": base_e,
+                "sure_sn": round(max(0.0, base_e - base_s), 3),
+                "etiket": "Anlatim",
+                "sebep": f"{title} [Split Facecam: {facecam_layout.corner}]",
+                "split_facecam": {
+                    "cam_box": list(facecam_layout.cam_box),
+                    "corner": str(facecam_layout.corner),
+                    "main_crop_x": float(facecam_layout.main_crop_x),
+                },
+            }
+        ]
+    else:
+        valid_shots = [s for s in (reframe_shots or []) if float(s.end_sec) > float(s.start_sec)]
+        if valid_shots:
+            clips = []
+            for idx, shot in enumerate(valid_shots, start=1):
+                s_sec = round(base_s + max(0.0, float(shot.start_sec)), 3)
+                e_sec = round(min(base_e, base_s + float(shot.end_sec)), 3)
+                if e_sec <= s_sec:
+                    continue
+                cx = round(float(shot.crop_x), 4)
+                ltype = getattr(shot, "layout_type", "studio_full")
+                cam_box = getattr(shot, "cam_box", None)
+                entry: dict[str, Any] = {
+                    "klip_no": idx,
+                    "start_sec": s_sec,
+                    "end_sec": e_sec,
+                    "sure_sn": round(e_sec - s_sec, 3),
+                    "etiket": "Anlatim",
+                    "sebep": f"{title} [{ltype} x={cx:.2f}]",
+                    "crop_x": cx,
+                }
+                if ltype == "split_facecam" and cam_box is not None:
+                    entry["split_facecam"] = {
+                        "cam_box": list(cam_box),
+                        "corner": str(getattr(shot, "corner", "") or "bottom_right"),
+                        "main_crop_x": cx,
+                    }
+                clips.append(entry)
+        else:
+            clips = [
+                {
+                    "klip_no": 1,
+                    "start_sec": base_s,
+                    "end_sec": base_e,
+                    "sure_sn": round(max(0.0, base_e - base_s), 3),
+                    "etiket": "Anlatim",
+                    "sebep": title,
+                }
+            ]
+
     return {
         "video_adi": video_path.name,
         "video_yolu": str(video_path.resolve()),
@@ -825,14 +934,5 @@ def build_short_nle_plan(
             "miks_kanal_no": tracks.get("miks_kanal_no"),
             "toplam_ses_akisi": len(tracks.get("kanallar") or []),
         },
-        "klipler": [
-            {
-                "klip_no": 1,
-                "start_sec": s_sec,
-                "end_sec": e_sec,
-                "sure_sn": round(max(0.0, e_sec - s_sec), 3),
-                "etiket": "Anlatim",
-                "sebep": title,
-            }
-        ],
+        "klipler": clips,
     }

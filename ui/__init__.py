@@ -94,6 +94,7 @@ class UserSettings:
     shorts_wizard_completed: bool = False
     shorts_engine: str = "fast"  # "ollama" | "gemini" | "fast"
     shorts_style: str = "story"  # "story" | "montage"
+    framing_mode: str = "center"  # "center" | "podcast"
     shorts_output_mode: str = "mp4_davinci"  # "mp4_only" | "mp4_davinci" | "mp4_premiere" | "davinci_only" | "premiere_only"
     ollama_model: str = "qwen2.5:7b"
     gemini_api_key: str = ""
@@ -255,8 +256,8 @@ QPushButton#TrackPill {
     color: #7DD3FC;
     border: 1px solid rgba(56, 189, 248, 0.30);
     border-radius: 11px;
-    padding: 5px 11px;
-    font-size: 12px;
+    padding: 5px 9px;
+    font-size: 11px;
     font-weight: 500;
 }
 
@@ -310,6 +311,29 @@ QPushButton#SecondaryBtn:hover {
     background-color: rgba(51, 65, 85, 0.95);
     border-color: #38BDF8;
     color: #F8FAFC;
+}
+
+QPushButton#CancelDangerBtn {
+    background-color: rgba(127, 29, 29, 0.28);
+    color: #FCA5A5;
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    border-radius: 10px;
+    padding: 5px 16px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 20px;
+}
+
+QPushButton#CancelDangerBtn:hover {
+    background-color: rgba(185, 28, 28, 0.42);
+    border-color: #F87171;
+    color: #FEE2E2;
+}
+
+QPushButton#CancelDangerBtn:disabled {
+    background-color: rgba(51, 65, 85, 0.45);
+    color: #64748B;
+    border-color: rgba(148, 163, 184, 0.18);
 }
 
 QPushButton#AccentBtn {

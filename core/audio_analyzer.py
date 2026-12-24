@@ -17,6 +17,11 @@ from typing import Any
 import numpy as np
 
 from core import SUBPROCESS_FLAGS, ensure_ffmpeg_in_path
+from core.cancellation import (
+    check_cancelled,
+    get_active_controller,
+    wait_proc_cancellable,
+)
 
 
 def _mm_ss_floor(seconds: float) -> str:
@@ -137,6 +142,11 @@ def volumedetect_stream(
     start_offset_sec: float = 0.0,
 ) -> tuple[float | None, float | None]:
     """Measure mean_volume and max_volume (dB) of a single audio stream via FFmpeg volumedetect."""
+    import shutil
+    import tempfile
+
+    ctrl = get_active_controller()
+    check_cancelled("audio_analyze", ctrl)
     ffmpeg_bin, _ = ensure_ffmpeg_in_path()
     cmd = [ffmpeg_bin, "-v", "info"]
     if start_offset_sec > 0.0:
@@ -156,18 +166,37 @@ def volumedetect_stream(
             "NUL" if os.name == "nt" else "/dev/null",
         ]
     )
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=SUBPROCESS_FLAGS,
-    )
+    work_dir = Path(tempfile.mkdtemp(prefix="kliptakt_vd_"))
+    if ctrl is not None:
+        ctrl.register_temp_dir(str(work_dir))
+    err_log = work_dir / "vd_err.log"
+    stderr_text = ""
+    try:
+        with open(err_log, "wb") as ef:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=ef,
+                creationflags=SUBPROCESS_FLAGS,
+            )
+            if ctrl is not None:
+                ctrl.register_proc(proc)
+            try:
+                wait_proc_cancellable(proc, stage="audio_analyze", controller=ctrl)
+            finally:
+                if ctrl is not None:
+                    ctrl.unregister_proc(proc)
+        if err_log.is_file():
+            stderr_text = err_log.read_text(encoding="utf-8", errors="replace")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if ctrl is not None and not work_dir.exists():
+            ctrl.unregister_temp_dir(str(work_dir))
+
     mean_v: float | None = None
     max_v: float | None = None
-    m1 = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", res.stderr)
-    m2 = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", res.stderr)
+    m1 = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", stderr_text)
+    m2 = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", stderr_text)
     if m1:
         mean_v = float(m1.group(1))
     if m2:
@@ -230,13 +259,16 @@ def detect_audio_tracks(
         }
 
     def _measure(stream_info: dict[str, Any]) -> tuple[float | None, float | None]:
+        check_cancelled("audio_analyze")
         idx = int(stream_info["akis_indeksi"])
         if quick_scan and duration_sec > 180.0:
             return _quick_multiwindow_volumedetect(video_path, idx, duration_sec)
         return volumedetect_stream(video_path, idx)
 
+    check_cancelled("audio_analyze")
     with ThreadPoolExecutor(max_workers=max(1, min(4, len(streams_copy)))) as pool:
         measurements = list(pool.map(_measure, streams_copy))
+    check_cancelled("audio_analyze")
 
     active_tracks: list[dict[str, Any]] = []
     for stream_info, (mean_v, max_v) in zip(streams_copy, measurements):
@@ -391,6 +423,8 @@ def analyze_action_peaks(
     sub_win = int(sample_rate * 0.1)
 
     for sec in range(total_secs):
+        if sec % 60 == 0:
+            check_cancelled("audio_analyze")
         seg = audio_array[sec * sample_rate : (sec + 1) * sample_rate]
         if seg.size == 0:
             rms_db = -90.0

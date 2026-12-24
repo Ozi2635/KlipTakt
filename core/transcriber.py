@@ -19,6 +19,13 @@ import wave
 import numpy as np
 
 from core import CACHE_DIR, SUBPROCESS_FLAGS, ensure_ffmpeg_in_path
+from core.cancellation import (
+    OperationCancelled,
+    check_cancelled,
+    get_active_controller,
+    terminate_proc_safely,
+    wait_proc_cancellable,
+)
 
 
 def register_nvidia_dll_dirs() -> None:
@@ -146,6 +153,14 @@ class TranscriptResult:
         return asdict(self)
 
     def save_json(self, path: Path) -> None:
+        """Persist transcript JSON ONLY when non-empty; never cache 0-segment transcripts."""
+        if not self.segments:
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
@@ -187,7 +202,14 @@ class TranscriptResult:
 
     @classmethod
     def load_json(cls, path: Path) -> TranscriptResult:
-        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        res = cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        if not res.segments:
+            res.checked_with_retry = False
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        return res
 
 
 def extract_16k_mono_wav(
@@ -195,39 +217,80 @@ def extract_16k_mono_wav(
     wav_path: Path,
     audio_stream_index: int = 0,
 ) -> Path:
-    """Extract selected audio stream from video into a 16kHz mono 16-bit PCM WAV file."""
+    """Extract selected audio stream from video into a 16kHz mono 16-bit PCM WAV file.
+    Uses a pure-ASCII temp directory and stderr log file to prevent Windows emoji/pipe deadlocks.
+    """
+    import shutil
+    import tempfile
+
     ffmpeg_bin, _ = ensure_ffmpeg_in_path()
+    wav_path = wav_path.resolve()
     wav_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-v",
-        "error",
-        "-i",
-        str(video_path.resolve()),
-        "-map",
-        f"0:a:{audio_stream_index}",
-        "-vn",
-        "-acodec",
-        "pcm_s16le",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        str(wav_path.resolve()),
-    ]
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=SUBPROCESS_FLAGS,
-    )
-    if res.returncode != 0 or not wav_path.is_file():
-        err_tail = "\n".join(res.stderr.splitlines()[-15:])
-        raise RuntimeError(f"FFmpeg audio extraction failed ({video_path.name}):\n{err_tail}")
-    return wav_path
+    ctrl = get_active_controller()
+    check_cancelled("extract_audio", ctrl)
+    work_dir = Path(tempfile.mkdtemp(prefix="kliptakt_"))
+    if ctrl is not None:
+        ctrl.register_temp_dir(str(work_dir))
+    try:
+        temp_wav = work_dir / "audio_16k.wav"
+        err_log = work_dir / "ffmpeg_err.log"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(video_path.resolve()),
+            "-map",
+            f"0:a:{audio_stream_index}",
+            "-vn",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            str(temp_wav),
+        ]
+        with open(err_log, "wb") as ef:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=ef,
+                creationflags=SUBPROCESS_FLAGS,
+            )
+            if ctrl is not None:
+                ctrl.register_proc(proc)
+            try:
+                ret = wait_proc_cancellable(
+                    proc,
+                    timeout_sec=900,
+                    stage="extract_audio",
+                    controller=ctrl,
+                )
+            except OperationCancelled:
+                raise
+            except subprocess.TimeoutExpired as exc:
+                err_tail = err_log.read_text(encoding="utf-8", errors="replace")[-1200:]
+                raise RuntimeError(
+                    f"FFmpeg audio extraction timed out ({video_path.name}):\n{err_tail}"
+                ) from exc
+            finally:
+                if ctrl is not None:
+                    ctrl.unregister_proc(proc)
+
+        check_cancelled("extract_audio", ctrl)
+        if ret != 0 or not temp_wav.is_file():
+            err_tail = "\n".join(
+                err_log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+            )
+            raise RuntimeError(f"FFmpeg audio extraction failed ({video_path.name}):\n{err_tail}")
+        shutil.move(str(temp_wav), str(wav_path))
+        return wav_path
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if ctrl is not None and not work_dir.exists():
+            ctrl.unregister_temp_dir(str(work_dir))
 
 
 def load_wav_as_numpy(wav_path: Path) -> tuple[np.ndarray, int]:
@@ -337,6 +400,7 @@ class WhisperTranscriber:
             vad_threshold: float = 0.35,
             min_silence_ms: int = 400,
         ) -> tuple[list[TranscriptSegment], Any]:
+            check_cancelled("transcribe")
             model = self._get_model()
             seg_iter, info = model.transcribe(
                 audio_work,
@@ -353,6 +417,7 @@ class WhisperTranscriber:
             )
             collected: list[TranscriptSegment] = []
             for idx, seg in enumerate(seg_iter, start=1):
+                check_cancelled("transcribe")
                 text = seg.text.strip()
                 if not text:
                     continue
@@ -391,6 +456,8 @@ class WhisperTranscriber:
 
         try:
             segments, info = _run_with_retry()
+        except OperationCancelled:
+            raise
         except RuntimeError:
             if self.device == "cuda":
                 self._model = None
@@ -431,7 +498,11 @@ def transcribe_in_subprocess(
 ) -> TranscriptResult:
     """Run faster-whisper inside an isolated child Python process and terminate it upon completion.
     Guarantees 100% of CUDA VRAM is released before launching local Ollama LLM on 4-6 GB GPUs.
+    Only persists `output_json_path` cache when at least 1 speech segment was transcribed.
     """
+    import shutil
+    import tempfile
+
     project_root = Path(__file__).resolve().parent.parent
     python_exe = Path(sys.executable)
     if python_exe.name.lower() == "pythonw.exe":
@@ -439,53 +510,77 @@ def transcribe_in_subprocess(
         if console_candidate.is_file():
             python_exe = console_candidate
 
-    cmd = [
-        str(python_exe),
-        "-m",
-        "core.transcriber",
-        "--wav",
-        str(wav_path.resolve()),
-        "--output",
-        str(output_json_path.resolve()),
-        "--video-name",
-        video_name,
-        "--model",
-        model_name,
-        "--device",
-        device,
-        "--language",
-        language,
-    ]
-    if initial_prompt.strip():
-        cmd.extend(["--initial-prompt", initial_prompt.strip()])
+    ctrl = get_active_controller()
+    check_cancelled("transcribe_subprocess", ctrl)
+    ipc_dir = Path(tempfile.mkdtemp(prefix="kliptakt_tr_"))
+    if ctrl is not None:
+        ctrl.register_temp_dir(str(ipc_dir))
+    ipc_json = ipc_dir / "transcript_ipc.json"
+    proc: subprocess.Popen | None = None
+    try:
+        cmd = [
+            str(python_exe),
+            "-m",
+            "core.transcriber",
+            "--wav",
+            str(wav_path.resolve()),
+            "--output",
+            str(ipc_json),
+            "--video-name",
+            video_name,
+            "--model",
+            model_name,
+            "--device",
+            device,
+            "--language",
+            language,
+            "--raw-ipc",
+        ]
+        if initial_prompt.strip():
+            cmd.extend(["--initial-prompt", initial_prompt.strip()])
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(project_root),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=SUBPROCESS_FLAGS,
-    )
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(project_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=SUBPROCESS_FLAGS,
+        )
+        if ctrl is not None:
+            ctrl.register_proc(proc)
 
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        clean = line.strip()
-        if clean.startswith("PROGRESS:") and progress_callback is not None:
-            try:
-                val = float(clean.split(":", 1)[1])
-                progress_callback(min(1.0, max(0.0, val)))
-            except ValueError:
-                pass
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if ctrl is not None and ctrl.is_cancelled:
+                terminate_proc_safely(proc, grace_sec=2.0)
+                ctrl.check_cancelled("transcribe_subprocess")
+            clean = line.strip()
+            if clean.startswith("PROGRESS:") and progress_callback is not None:
+                try:
+                    val = float(clean.split(":", 1)[1])
+                    progress_callback(min(1.0, max(0.0, val)))
+                except ValueError:
+                    pass
 
-    stderr_text = proc.stderr.read() if proc.stderr is not None else ""
-    ret = proc.wait()
-    if ret != 0 or not output_json_path.is_file():
-        raise RuntimeError(f"Whisper subprocess failed (exit {ret}):\n{stderr_text[-1200:]}")
+        check_cancelled("transcribe_subprocess", ctrl)
+        stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+        ret = wait_proc_cancellable(proc, stage="transcribe_subprocess", controller=ctrl)
+        if ret != 0 or not ipc_json.is_file():
+            raise RuntimeError(f"Whisper subprocess failed (exit {ret}):\n{stderr_text[-1200:]}")
 
-    return TranscriptResult.load_json(output_json_path)
+        result = TranscriptResult.from_dict(json.loads(ipc_json.read_text(encoding="utf-8")))
+        check_cancelled("transcribe_subprocess", ctrl)
+        result.save_json(output_json_path)
+        return result
+    finally:
+        if proc is not None and ctrl is not None:
+            ctrl.unregister_proc(proc)
+        shutil.rmtree(ipc_dir, ignore_errors=True)
+        if ctrl is not None and not ipc_dir.exists():
+            ctrl.unregister_temp_dir(str(ipc_dir))
 
 
 def _cli_main() -> int:
@@ -500,6 +595,7 @@ def _cli_main() -> int:
     parser.add_argument("--device", default="auto", help="auto, cuda, or cpu")
     parser.add_argument("--language", default="auto", help="Language code or auto")
     parser.add_argument("--initial-prompt", default="", help="Optional domain terms")
+    parser.add_argument("--raw-ipc", action="store_true", help="Write raw IPC JSON even if empty")
     args = parser.parse_args()
 
     audio_array, _ = load_wav_as_numpy(Path(args.wav))
@@ -515,7 +611,15 @@ def _cli_main() -> int:
         initial_prompt=args.initial_prompt,
         progress_callback=_emit_progress,
     )
-    result.save_json(Path(args.output))
+    out_path = Path(args.output)
+    if args.raw_ipc:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(result.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    else:
+        result.save_json(out_path)
     return 0
 
 

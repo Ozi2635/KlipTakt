@@ -215,6 +215,70 @@ def export_davinci_fcpxml(
             },
         )
 
+        # Optional 9:16 Split-Screen Facecam (2-layer: V1 main + V2 lane="1" facecam)
+        split_info = clip.get("split_facecam") if vertical_9x16 else None
+        crop_x_val = clip.get("crop_x")
+        if split_info:
+            src_w = max(1.0, float(media["width"]))
+            src_h = max(1.0, float(media["height"]))
+            main_cx = float(split_info.get("main_crop_x", 0.5))
+            scaled_w = 1248.0 * (src_w / src_h)
+            main_pos_x = ((0.5 - main_cx) * scaled_w / 1920.0) * 100.0
+            ac = ET.SubElement(asset_clip, "adjust-crop", {"mode": "trim"})
+            ET.SubElement(ac, "trim-rect", {"bottom": "35.00"})
+            ET.SubElement(
+                asset_clip,
+                "adjust-transform",
+                {"position": f"{main_pos_x:.2f} 17.50"},
+            )
+
+            cam_x, cam_y, cam_w, cam_h = (float(v) for v in split_info["cam_box"])
+            left_pct = max(0.0, (cam_x / src_w) * 100.0)
+            right_pct = max(0.0, ((src_w - (cam_x + cam_w)) / src_w) * 100.0)
+            top_pct = max(0.0, (cam_y / src_h) * 100.0)
+            bot_pct = max(0.0, ((src_h - (cam_y + cam_h)) / src_h) * 100.0)
+            cam_scale = max(1.0, max(1080.0 / max(1.0, cam_w), 672.0 / max(1.0, cam_h)))
+
+            cam_clip = ET.SubElement(
+                asset_clip,
+                "asset-clip",
+                {
+                    "ref": "r2",
+                    "lane": "1",
+                    "offset": start_str,
+                    "name": f"Clip {added_clips:03d} [Facecam V2]",
+                    "start": start_str,
+                    "duration": dur_str,
+                    "format": "r1",
+                    "tcFormat": "NDF",
+                },
+            )
+            cac = ET.SubElement(cam_clip, "adjust-crop", {"mode": "trim"})
+            ET.SubElement(
+                cac,
+                "trim-rect",
+                {
+                    "left": f"{left_pct:.2f}",
+                    "right": f"{right_pct:.2f}",
+                    "top": f"{top_pct:.2f}",
+                    "bottom": f"{bot_pct:.2f}",
+                },
+            )
+            ET.SubElement(
+                cam_clip,
+                "adjust-transform",
+                {
+                    "position": "0 -32.50",
+                    "scale": f"{cam_scale:.2f} {cam_scale:.2f}",
+                },
+            )
+        elif vertical_9x16 and crop_x_val is not None:
+            cx = float(crop_x_val)
+            if abs(cx - 0.5) > 0.005:
+                scaled_w = 1920.0 * (float(media["width"]) / max(1.0, float(media["height"])))
+                pos_x = ((0.5 - cx) * scaled_w / 1920.0) * 100.0
+                ET.SubElement(asset_clip, "adjust-transform", {"position": f"{pos_x:.2f} 0"})
+
         # CRITICAL SYNC RULE (FCPXML v1.9):
         # Connected <asset-clip> elements MUST precede <marker> and satisfy:
         # child offset == parent start, child start == parent start, child duration == parent duration.

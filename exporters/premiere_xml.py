@@ -127,6 +127,8 @@ def export_premiere_xml(
                 "end": timeline_cursor + dur_frames,
                 "label": label,
                 "reason": reason,
+                "crop_x": raw_clip.get("crop_x"),
+                "split_facecam": raw_clip.get("split_facecam"),
             }
         )
         timeline_cursor += dur_frames
@@ -230,6 +232,60 @@ def export_premiere_xml(
         ET.SubElement(ci, "out").text = str(c["out"])
         _attach_video_file_node(ci)
 
+        # Optional 9:16 Split-Screen Facecam (V1 main crop) or Podcast horizontal reframe
+        split_info = c.get("split_facecam") if vertical_9x16 else None
+        crop_x_val = c.get("crop_x")
+        if split_info:
+            src_w = max(1.0, float(media["width"]))
+            src_h = max(1.0, float(media["height"]))
+            main_cx = float(split_info.get("main_crop_x", 0.5))
+            scaled_w = 1248.0 * (src_w / src_h)
+            main_horiz = (0.5 - main_cx) * (scaled_w / 1080.0)
+
+            cf = ET.SubElement(ci, "filter")
+            ce = ET.SubElement(cf, "effect")
+            ET.SubElement(ce, "name").text = "Crop"
+            ET.SubElement(ce, "effectid").text = "crop"
+            ET.SubElement(ce, "effectcategory").text = "transform"
+            ET.SubElement(ce, "effecttype").text = "filter"
+            ET.SubElement(ce, "mediatype").text = "video"
+            cp = ET.SubElement(ce, "parameter")
+            ET.SubElement(cp, "parameterid").text = "bottom"
+            ET.SubElement(cp, "name").text = "Bottom"
+            ET.SubElement(cp, "value").text = "35"
+
+            flt = ET.SubElement(ci, "filter")
+            eff = ET.SubElement(flt, "effect")
+            ET.SubElement(eff, "name").text = "Basic Motion"
+            ET.SubElement(eff, "effectid").text = "basic"
+            ET.SubElement(eff, "effectcategory").text = "motion"
+            ET.SubElement(eff, "effecttype").text = "motion"
+            ET.SubElement(eff, "mediatype").text = "video"
+            prm = ET.SubElement(eff, "parameter")
+            ET.SubElement(prm, "parameterid").text = "center"
+            ET.SubElement(prm, "name").text = "Center"
+            val_el = ET.SubElement(prm, "value")
+            ET.SubElement(val_el, "horiz").text = f"{main_horiz:.4f}"
+            ET.SubElement(val_el, "vert").text = "-0.1750"
+        elif vertical_9x16 and crop_x_val is not None:
+            cx = float(crop_x_val)
+            if abs(cx - 0.5) > 0.005:
+                scaled_w = 1920.0 * (float(media["width"]) / max(1.0, float(media["height"])))
+                horiz = (0.5 - cx) * (scaled_w / 1080.0)
+                flt = ET.SubElement(ci, "filter")
+                eff = ET.SubElement(flt, "effect")
+                ET.SubElement(eff, "name").text = "Basic Motion"
+                ET.SubElement(eff, "effectid").text = "basic"
+                ET.SubElement(eff, "effectcategory").text = "motion"
+                ET.SubElement(eff, "effecttype").text = "motion"
+                ET.SubElement(eff, "mediatype").text = "video"
+                prm = ET.SubElement(eff, "parameter")
+                ET.SubElement(prm, "parameterid").text = "center"
+                ET.SubElement(prm, "name").text = "Center"
+                val_el = ET.SubElement(prm, "value")
+                ET.SubElement(val_el, "horiz").text = f"{horiz:.4f}"
+                ET.SubElement(val_el, "vert").text = "0"
+
         mk = ET.SubElement(ci, "marker")
         ET.SubElement(mk, "comment").text = c["reason"]
         ET.SubElement(mk, "name").text = _short_marker_name(c["label"], c["reason"])
@@ -237,6 +293,73 @@ def export_premiere_xml(
         ET.SubElement(mk, "out").text = "-1"
 
         _attach_symmetric_links(ci, idx)
+
+    # Optional V2 track for 9:16 Split-Screen Facecam (editable independent layer)
+    if vertical_9x16 and any(c.get("split_facecam") for c in valid_clips):
+        v2_track = ET.SubElement(video_sec, "track")
+        ET.SubElement(v2_track, "enabled").text = "TRUE"
+        ET.SubElement(v2_track, "locked").text = "FALSE"
+        src_w = max(1.0, float(media["width"]))
+        src_h = max(1.0, float(media["height"]))
+        for c in valid_clips:
+            split_info = c.get("split_facecam")
+            if not split_info:
+                continue
+            idx = c["idx"]
+            cam_x, cam_y, cam_w, cam_h = (float(v) for v in split_info["cam_box"])
+            left_pct = max(0.0, (cam_x / src_w) * 100.0)
+            right_pct = max(0.0, ((src_w - (cam_x + cam_w)) / src_w) * 100.0)
+            top_pct = max(0.0, (cam_y / src_h) * 100.0)
+            bot_pct = max(0.0, ((src_h - (cam_y + cam_h)) / src_h) * 100.0)
+            cam_scale_pct = max(100.0, max(1080.0 / max(1.0, cam_w), 672.0 / max(1.0, cam_h)) * 100.0)
+
+            ci2 = ET.SubElement(v2_track, "clipitem", {"id": f"clipitem-v2-{idx}"})
+            ET.SubElement(ci2, "masterclipid").text = "masterclip-video-main"
+            ET.SubElement(ci2, "name").text = f"Clip {idx:03d} [Facecam V2]"
+            ET.SubElement(ci2, "enabled").text = "TRUE"
+            ET.SubElement(ci2, "duration").text = str(total_frames)
+            _append_rate(ci2, timebase, is_ntsc)
+            ET.SubElement(ci2, "start").text = str(c["start"])
+            ET.SubElement(ci2, "end").text = str(c["end"])
+            ET.SubElement(ci2, "in").text = str(c["in"])
+            ET.SubElement(ci2, "out").text = str(c["out"])
+            ET.SubElement(ci2, "file", {"id": "file-video-main"})
+
+            cf2 = ET.SubElement(ci2, "filter")
+            ce2 = ET.SubElement(cf2, "effect")
+            ET.SubElement(ce2, "name").text = "Crop"
+            ET.SubElement(ce2, "effectid").text = "crop"
+            ET.SubElement(ce2, "effectcategory").text = "transform"
+            ET.SubElement(ce2, "effecttype").text = "filter"
+            ET.SubElement(ce2, "mediatype").text = "video"
+            for pid, pname, pval in (
+                ("left", "Left", left_pct),
+                ("right", "Right", right_pct),
+                ("top", "Top", top_pct),
+                ("bottom", "Bottom", bot_pct),
+            ):
+                cp2 = ET.SubElement(ce2, "parameter")
+                ET.SubElement(cp2, "parameterid").text = pid
+                ET.SubElement(cp2, "name").text = pname
+                ET.SubElement(cp2, "value").text = f"{pval:.2f}"
+
+            mf2 = ET.SubElement(ci2, "filter")
+            me2 = ET.SubElement(mf2, "effect")
+            ET.SubElement(me2, "name").text = "Basic Motion"
+            ET.SubElement(me2, "effectid").text = "basic"
+            ET.SubElement(me2, "effectcategory").text = "motion"
+            ET.SubElement(me2, "effecttype").text = "motion"
+            ET.SubElement(me2, "mediatype").text = "video"
+            sp = ET.SubElement(me2, "parameter")
+            ET.SubElement(sp, "parameterid").text = "scale"
+            ET.SubElement(sp, "name").text = "Scale"
+            ET.SubElement(sp, "value").text = f"{cam_scale_pct:.2f}"
+            cp_c = ET.SubElement(me2, "parameter")
+            ET.SubElement(cp_c, "parameterid").text = "center"
+            ET.SubElement(cp_c, "name").text = "Center"
+            val_c = ET.SubElement(cp_c, "value")
+            ET.SubElement(val_c, "horiz").text = "0"
+            ET.SubElement(val_c, "vert").text = "0.3250"
 
     # ---------------- AUDIO SECTION (A1 = Game/Video Audio, A2 = Synced Mic WAV, ...) ----------------
     audio_sec = ET.SubElement(seq_media, "audio")

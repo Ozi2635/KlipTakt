@@ -218,6 +218,19 @@ class SettingsDialog(QDialog):
         self._select_combo_data(self.combo_shorts_style, self.settings.shorts_style)
         form_shorts.addRow(self.i18n.t("lbl_shorts_style"), self.combo_shorts_style)
 
+        self.combo_framing_mode = QComboBox()
+        self.combo_framing_mode.addItem(
+            self.i18n.t("shorts_framing_menu_center"), "center"
+        )
+        self.combo_framing_mode.addItem(
+            self.i18n.t("shorts_framing_menu_podcast"), "podcast"
+        )
+        self.combo_framing_mode.addItem(
+            self.i18n.t("shorts_framing_menu_split_facecam"), "split_facecam"
+        )
+        self._select_combo_data(self.combo_framing_mode, self.settings.framing_mode)
+        form_shorts.addRow(self.i18n.t("lbl_shorts_framing"), self.combo_framing_mode)
+
         self.combo_shorts_output = QComboBox()
         for code in (
             "mp4_only",
@@ -386,6 +399,7 @@ class SettingsDialog(QDialog):
         self.settings.custom_control_max = round(self.sp_control_max.value(), 1)
 
         self.settings.shorts_style = str(self.combo_shorts_style.currentData() or "story")
+        self.settings.framing_mode = str(self.combo_framing_mode.currentData() or "center")
         self.settings.shorts_output_mode = str(
             self.combo_shorts_output.currentData() or "mp4_davinci"
         )
