@@ -1,0 +1,66 @@
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Local secrets & user preferences
+.env
+.env.*
+!.env.example
+user_settings.json
+
+# Runtime caches & generated outputs
+.cache/
+output/
+cikti/
+gecici/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Media, audio, subtitle & NLE timeline exports
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.m4v
+*.wav
+*.mp3
+*.flac
+*.aac
+*.ogg
+*.ass
+*.srt
+*.fcpxml
+*.xml
+*.jpg
+*.jpeg
+*.png
+!docs/*.png
+!docs/*.jpg
+*.log
+*.tmp
+
+# Model weights & binaries
+*.bin
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.gguf
+models/
+huggingface/
+
+# Bundled executables & native libraries
+ffmpeg.exe
+ffprobe.exe
+ffplay.exe
+*.exe
+*.dll
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

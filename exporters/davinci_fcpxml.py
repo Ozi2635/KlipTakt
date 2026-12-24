@@ -1,0 +1,238 @@
+"""DaVinci Resolve compatible FCPXML v1.9 timeline exporter.
+Preserves exact separate synced microphone WAV attachment (lane="-1": child offset == parent start,
+child start == parent start, child duration == parent duration), color-coded markers,
+and full UTF-8 URL-encoded file URIs for Turkish, Cyrillic, and Chinese paths.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+import xml.etree.ElementTree as ET
+
+from exporters import (
+    detect_auxiliary_audio_tracks,
+    export_auxiliary_wavs,
+    path_to_fcpxml_uri,
+    probe_timeline_media,
+)
+
+
+def _frames_to_fcpxml_rational(frames: int, fps_num: int, fps_den: int) -> str:
+    if frames <= 0:
+        return "0s"
+    return f"{frames * fps_den}/{fps_num}s"
+
+
+def _short_marker_title(reason: str, limit: int = 58) -> str:
+    single = " ".join(reason.split())
+    if len(single) > limit:
+        return single[: limit - 3].rstrip() + "..."
+    return single
+
+
+def export_davinci_fcpxml(
+    plan_or_path: dict[str, Any] | Path,
+    output_fcpxml_path: Path,
+    include_mix: bool = False,
+    reuse_wav: bool = True,
+) -> tuple[Path, dict[str, Any]]:
+    """Export rough cut plan to DaVinci Resolve FCPXML v1.9 with synced lane='-1' WAV audio."""
+    if isinstance(plan_or_path, Path):
+        plan = json.loads(plan_or_path.read_text(encoding="utf-8"))
+    else:
+        plan = plan_or_path
+
+    video_path = Path(plan["video_yolu"]).resolve()
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Source video not found: {video_path}")
+
+    output_fcpxml_path = output_fcpxml_path.resolve()
+    output_dir = output_fcpxml_path.parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    media = probe_timeline_media(video_path)
+    fps_num = int(media["fps_num"])
+    fps_den = int(media["fps_den"])
+    fps_float = float(media["fps_float"])
+    total_frames = int(media["total_frames"])
+    exact_duration_sec = total_frames / fps_float
+
+    frame_dur = f"{fps_den}/{fps_num}s"
+    asset_dur = _frames_to_fcpxml_rational(total_frames, fps_num, fps_den)
+    fps_int = int(round(fps_float))
+    video_uri = path_to_fcpxml_uri(video_path)
+    audio_rate_label = "48k" if media["audio_rate"] == 48000 else f"{media['audio_rate'] // 1000}k"
+
+    plan_audio_info = plan.get("ses_kanallari") or {}
+    aux_tracks = detect_auxiliary_audio_tracks(
+        video_path=video_path,
+        audio_streams=media["ses_kanallari"],
+        plan_audio_info=plan_audio_info,
+        include_mix=include_mix,
+    )
+    exported_wavs = export_auxiliary_wavs(
+        video_path=video_path,
+        aux_tracks=aux_tracks,
+        output_dir=output_dir,
+        exact_duration_sec=exact_duration_sec,
+        reuse_wav=reuse_wav,
+    )
+
+    fcpxml = ET.Element("fcpxml", {"version": "1.9"})
+    resources = ET.SubElement(fcpxml, "resources")
+
+    ET.SubElement(
+        resources,
+        "format",
+        {
+            "id": "r1",
+            "name": f"FFVideoFormat{media['height']}p{fps_int}",
+            "frameDuration": frame_dur,
+            "width": str(media["width"]),
+            "height": str(media["height"]),
+            "colorSpace": "1-1-1 (Rec. 709)",
+        },
+    )
+
+    video_asset = ET.SubElement(
+        resources,
+        "asset",
+        {
+            "id": "r2",
+            "name": video_path.name,
+            "start": "0s",
+            "duration": asset_dur,
+            "hasVideo": "1",
+            "format": "r1",
+            "hasAudio": "1",
+            "audioSources": str(media["audio_sources"]),
+            "audioChannels": str(media["audio_channels"]),
+            "audioRate": str(media["audio_rate"]),
+        },
+    )
+    ET.SubElement(video_asset, "media-rep", {"kind": "original-media", "src": video_uri})
+
+    for aux in exported_wavs:
+        aux_asset = ET.SubElement(
+            resources,
+            "asset",
+            {
+                "id": aux["asset_id"],
+                "name": aux["wav_path"].name,
+                "start": "0s",
+                "duration": asset_dur,
+                "hasVideo": "0",
+                "hasAudio": "1",
+                "audioSources": "1",
+                "audioChannels": str(aux["channels"]),
+                "audioRate": str(aux["sample_rate"]),
+            },
+        )
+        ET.SubElement(aux_asset, "media-rep", {"kind": "original-media", "src": aux["fcpxml_uri"]})
+
+    library = ET.SubElement(fcpxml, "library")
+    event = ET.SubElement(library, "event", {"name": "KlipTakt Rough Cut"})
+    project = ET.SubElement(event, "project", {"name": f"{video_path.stem} - KlipTakt"})
+    sequence = ET.SubElement(
+        project,
+        "sequence",
+        {
+            "format": "r1",
+            "duration": "0s",
+            "tcStart": "0s",
+            "tcFormat": "NDF",
+            "audioLayout": "stereo",
+            "audioRate": audio_rate_label,
+        },
+    )
+    spine = ET.SubElement(sequence, "spine")
+
+    offset_frames = 0
+    added_clips = 0
+    connected_audio_clips = 0
+    marker_counts: dict[str, int] = {"Aksiyon": 0, "Anlatim": 0, "Kontrol": 0}
+
+    for clip in plan.get("klipler", []):
+        start_frame = max(0, int(round(float(clip["start_sec"]) * fps_float)))
+        end_frame = min(total_frames, int(round(float(clip["end_sec"]) * fps_float)))
+        dur_frames = end_frame - start_frame
+        if dur_frames <= 0:
+            continue
+
+        added_clips += 1
+        label = str(clip.get("etiket", "Anlatim"))
+        marker_counts[label] = marker_counts.get(label, 0) + 1
+        reason = str(clip.get("sebep", ""))
+
+        offset_str = _frames_to_fcpxml_rational(offset_frames, fps_num, fps_den)
+        start_str = _frames_to_fcpxml_rational(start_frame, fps_num, fps_den)
+        dur_str = _frames_to_fcpxml_rational(dur_frames, fps_num, fps_den)
+
+        asset_clip = ET.SubElement(
+            spine,
+            "asset-clip",
+            {
+                "ref": "r2",
+                "offset": offset_str,
+                "name": f"Clip {added_clips:03d} [{label}]",
+                "start": start_str,
+                "duration": dur_str,
+                "format": "r1",
+                "tcFormat": "NDF",
+            },
+        )
+
+        # CRITICAL SYNC RULE (FCPXML v1.9):
+        # Connected <asset-clip> elements MUST precede <marker> and satisfy:
+        # child offset == parent start, child start == parent start, child duration == parent duration.
+        for aux in exported_wavs:
+            ET.SubElement(
+                asset_clip,
+                "asset-clip",
+                {
+                    "ref": aux["asset_id"],
+                    "lane": str(aux["lane"]),
+                    "offset": start_str,
+                    "name": f"Clip {added_clips:03d} [{aux['etiket_adi']}]",
+                    "start": start_str,
+                    "duration": dur_str,
+                    "audioRole": aux["audio_role"],
+                },
+            )
+            connected_audio_clips += 1
+
+        marker_attrs: dict[str, str] = {
+            "start": start_str,
+            "duration": frame_dur,
+            "value": f"[{label}] {_short_marker_title(reason)}",
+            "note": reason,
+        }
+        if label == "Aksiyon":
+            marker_attrs["completed"] = "1"
+        elif label == "Kontrol":
+            marker_attrs["completed"] = "0"
+
+        ET.SubElement(asset_clip, "marker", marker_attrs)
+        offset_frames += dur_frames
+
+    sequence.set("duration", _frames_to_fcpxml_rational(offset_frames, fps_num, fps_den))
+
+    ET.indent(fcpxml, space="  ")
+    xml_body = ET.tostring(fcpxml, encoding="unicode")
+    full_xml = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + xml_body + "\n"
+    output_fcpxml_path.write_text(full_xml, encoding="utf-8")
+
+    return output_fcpxml_path, {
+        "format": "fcpxml",
+        "path": str(output_fcpxml_path),
+        "clip_count": added_clips,
+        "connected_audio_clips": connected_audio_clips,
+        "total_frames": offset_frames,
+        "total_duration_sec": round(offset_frames / fps_float, 3),
+        "fps": f"{fps_num}/{fps_den}",
+        "video_uri": video_uri,
+        "aux_wavs": [str(a["wav_path"]) for a in exported_wavs],
+        "markers": marker_counts,
+    }

@@ -1,0 +1,483 @@
+"""Audio stream inspection (ffprobe + volumedetect), track role classification,
+microphone silence detection, game/action energy peak analysis, and thumbnail extraction.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Any
+
+import numpy as np
+
+from core import SUBPROCESS_FLAGS, ensure_ffmpeg_in_path
+
+
+def _mm_ss_floor(seconds: float) -> str:
+    sec = max(0, int(max(0.0, seconds)))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def probe_media(video_path: Path) -> dict[str, Any]:
+    """Read exact container, video frame rate/timebase, and audio stream metadata via ffprobe."""
+    _, ffprobe_bin = ensure_ffmpeg_in_path()
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-show_format",
+        "-show_streams",
+        "-of",
+        "json",
+        str(video_path.resolve()),
+    ]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        creationflags=SUBPROCESS_FLAGS,
+    )
+    raw = json.loads(res.stdout)
+
+    duration_sec = round(float(raw.get("format", {}).get("duration", 0.0)), 3)
+    file_size_mb = round(video_path.stat().st_size / (1024 * 1024), 1)
+    width = 1920
+    height = 1080
+    codec_name: str | None = None
+    r_frame_rate: str | None = None
+    avg_frame_rate: str | None = None
+    time_base: str | None = None
+    fps_frac = Fraction(60, 1)
+    nb_frames: int | None = None
+
+    audio_streams: list[dict[str, Any]] = []
+    audio_idx = 0
+
+    for stream in raw.get("streams", []):
+        ctype = stream.get("codec_type")
+        if ctype == "video" and codec_name is None:
+            width = int(stream.get("width") or 1920)
+            height = int(stream.get("height") or 1080)
+            codec_name = stream.get("codec_name")
+            r_frame_rate = stream.get("r_frame_rate")
+            avg_frame_rate = stream.get("avg_frame_rate")
+            time_base = stream.get("time_base")
+            rate_str = r_frame_rate or avg_frame_rate or "60/1"
+            if "/" in str(rate_str):
+                num_s, den_s = str(rate_str).split("/", 1)
+                if int(den_s) > 0:
+                    fps_frac = Fraction(int(num_s), int(den_s))
+            else:
+                fps_frac = Fraction(str(rate_str)).limit_denominator(10000)
+            if stream.get("nb_frames"):
+                try:
+                    nb_frames = int(stream["nb_frames"])
+                except (TypeError, ValueError):
+                    pass
+        elif ctype == "audio":
+            br_raw = stream.get("bit_rate")
+            try:
+                br = int(br_raw) if br_raw is not None else 0
+            except (TypeError, ValueError):
+                br = 0
+            audio_streams.append(
+                {
+                    "akis_indeksi": audio_idx,
+                    "kanal_no": audio_idx + 1,
+                    "stream_index": stream.get("index"),
+                    "ad": (stream.get("tags") or {}).get("name") or f"Track{audio_idx + 1}",
+                    "codec": stream.get("codec_name"),
+                    "sample_rate": int(stream.get("sample_rate") or 48000),
+                    "channels": int(stream.get("channels") or 2),
+                    "bit_rate": br,
+                    "bit_rate_kbps": round(br / 1000.0, 1),
+                }
+            )
+            audio_idx += 1
+
+    fps_float = float(fps_frac)
+    if nb_frames is None or nb_frames <= 0:
+        nb_frames = max(1, int(round(duration_sec * fps_float)))
+    if duration_sec <= 0.0:
+        duration_sec = round(nb_frames / fps_float, 3)
+
+    return {
+        "video": {
+            "sure_sn": duration_sec,
+            "dosya_boyutu_mb": file_size_mb,
+            "cozunurluk": f"{width}x{height}",
+            "genislik": width,
+            "yukseklik": height,
+            "codec": codec_name,
+            "r_frame_rate": r_frame_rate,
+            "avg_frame_rate": avg_frame_rate,
+            "fps": round(fps_float, 4),
+            "fps_num": fps_frac.numerator,
+            "fps_den": fps_frac.denominator,
+            "time_base": time_base,
+            "nb_frames": nb_frames,
+        },
+        "ses_akislari": audio_streams,
+    }
+
+
+def volumedetect_stream(
+    video_path: Path,
+    audio_stream_index: int,
+    max_scan_sec: float | None = None,
+    start_offset_sec: float = 0.0,
+) -> tuple[float | None, float | None]:
+    """Measure mean_volume and max_volume (dB) of a single audio stream via FFmpeg volumedetect."""
+    ffmpeg_bin, _ = ensure_ffmpeg_in_path()
+    cmd = [ffmpeg_bin, "-v", "info"]
+    if start_offset_sec > 0.0:
+        cmd.extend(["-ss", f"{start_offset_sec:.2f}"])
+    cmd.extend(["-i", str(video_path.resolve())])
+    if max_scan_sec is not None and max_scan_sec > 0.0:
+        cmd.extend(["-t", f"{max_scan_sec:.2f}"])
+    cmd.extend(
+        [
+            "-map",
+            f"0:a:{audio_stream_index}",
+            "-vn",
+            "-af",
+            "volumedetect",
+            "-f",
+            "null",
+            "NUL" if os.name == "nt" else "/dev/null",
+        ]
+    )
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=SUBPROCESS_FLAGS,
+    )
+    mean_v: float | None = None
+    max_v: float | None = None
+    m1 = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", res.stderr)
+    m2 = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", res.stderr)
+    if m1:
+        mean_v = float(m1.group(1))
+    if m2:
+        max_v = float(m2.group(1))
+    return mean_v, max_v
+
+
+def _quick_multiwindow_volumedetect(
+    video_path: Path,
+    audio_stream_index: int,
+    duration_sec: float,
+) -> tuple[float | None, float | None]:
+    """Fast (<1.5s) 3-window volumedetect for large 20-40 GB videos when dropped into the UI."""
+    if duration_sec <= 180.0:
+        return volumedetect_stream(video_path, audio_stream_index)
+
+    offsets = [
+        min(10.0, duration_sec * 0.05),
+        max(0.0, duration_sec * 0.45),
+        max(0.0, duration_sec * 0.80),
+    ]
+    means: list[float] = []
+    maxes: list[float] = []
+    for off in offsets:
+        mean_v, max_v = volumedetect_stream(
+            video_path,
+            audio_stream_index,
+            max_scan_sec=45.0,
+            start_offset_sec=off,
+        )
+        if mean_v is not None:
+            means.append(mean_v)
+        if max_v is not None:
+            maxes.append(max_v)
+
+    final_mean = round(sum(means) / len(means), 2) if means else None
+    final_max = round(max(maxes), 2) if maxes else None
+    return final_mean, final_max
+
+
+def detect_audio_tracks(
+    video_path: Path,
+    audio_streams: list[dict[str, Any]],
+    mic_override: int | None = None,
+    game_override: int | None = None,
+    quick_scan: bool = False,
+    duration_sec: float = 0.0,
+) -> dict[str, Any]:
+    """Scan all audio tracks in parallel and classify them into mic / game / mix / empty."""
+    streams_copy = [dict(s) for s in audio_streams]
+    if not streams_copy:
+        return {
+            "mikrofon_indeks": 0,
+            "mikrofon_kanal_no": 1,
+            "oyun_indeks": 0,
+            "oyun_kanal_no": 1,
+            "miks_indeks": None,
+            "miks_kanal_no": None,
+            "kanallar": [],
+        }
+
+    def _measure(stream_info: dict[str, Any]) -> tuple[float | None, float | None]:
+        idx = int(stream_info["akis_indeksi"])
+        if quick_scan and duration_sec > 180.0:
+            return _quick_multiwindow_volumedetect(video_path, idx, duration_sec)
+        return volumedetect_stream(video_path, idx)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(4, len(streams_copy)))) as pool:
+        measurements = list(pool.map(_measure, streams_copy))
+
+    active_tracks: list[dict[str, Any]] = []
+    for stream_info, (mean_v, max_v) in zip(streams_copy, measurements):
+        stream_info["mean_volume_db"] = mean_v
+        stream_info["max_volume_db"] = max_v
+        stream_info["dinamik_aralik_db"] = (
+            round(max_v - mean_v, 2) if (mean_v is not None and max_v is not None) else 0.0
+        )
+        is_empty = (max_v is None or max_v <= -80.0) or (0 < int(stream_info["bit_rate"]) < 5000)
+        stream_info["bos_mu"] = is_empty
+        stream_info["rol"] = "bos" if is_empty else "aktif"
+        if not is_empty:
+            active_tracks.append(stream_info)
+
+    max_idx = len(streams_copy) - 1
+    mic_idx = max(0, min(max_idx, (mic_override - 1))) if mic_override is not None else 0
+    game_idx = max(0, min(max_idx, (game_override - 1))) if game_override is not None else 0
+    mix_idx: int | None = None
+
+    if active_tracks and (mic_override is None or game_override is None):
+        if len(active_tracks) >= 3:
+            mix_candidate = max(
+                active_tracks,
+                key=lambda s: (
+                    s["mean_volume_db"] if s["mean_volume_db"] is not None else -999.0,
+                    s["bit_rate"],
+                ),
+            )
+            mix_idx = int(mix_candidate["akis_indeksi"])
+            remaining = [s for s in active_tracks if int(s["akis_indeksi"]) != mix_idx]
+            if len(remaining) >= 2:
+                sorted_rem = sorted(remaining, key=lambda s: s["dinamik_aralik_db"], reverse=True)
+                if mic_override is None:
+                    mic_idx = int(sorted_rem[0]["akis_indeksi"])
+                if game_override is None:
+                    game_idx = int(sorted_rem[-1]["akis_indeksi"])
+            elif len(remaining) == 1:
+                if mic_override is None:
+                    mic_idx = int(remaining[0]["akis_indeksi"])
+                if game_override is None:
+                    game_idx = int(remaining[0]["akis_indeksi"])
+        elif len(active_tracks) == 2:
+            sorted_act = sorted(active_tracks, key=lambda s: s["dinamik_aralik_db"], reverse=True)
+            if mic_override is None:
+                mic_idx = int(sorted_act[0]["akis_indeksi"])
+            if game_override is None:
+                game_idx = int(sorted_act[1]["akis_indeksi"])
+        else:
+            if mic_override is None:
+                mic_idx = int(active_tracks[0]["akis_indeksi"])
+            if game_override is None:
+                game_idx = int(active_tracks[0]["akis_indeksi"])
+
+    for stream_info in streams_copy:
+        if stream_info["bos_mu"]:
+            continue
+        idx = int(stream_info["akis_indeksi"])
+        if idx == mic_idx and idx == game_idx:
+            stream_info["rol"] = "mikrofon_ve_oyun"
+        elif idx == mic_idx:
+            stream_info["rol"] = "mikrofon"
+        elif idx == game_idx:
+            stream_info["rol"] = "oyun"
+        elif idx == mix_idx:
+            stream_info["rol"] = "miks"
+
+    return {
+        "mikrofon_indeks": mic_idx,
+        "mikrofon_kanal_no": mic_idx + 1,
+        "oyun_indeks": game_idx,
+        "oyun_kanal_no": game_idx + 1,
+        "miks_indeks": mix_idx,
+        "miks_kanal_no": (mix_idx + 1) if mix_idx is not None else None,
+        "kanallar": streams_copy,
+    }
+
+
+def analyze_mic_silences(
+    audio_array: np.ndarray,
+    sample_rate: int = 16000,
+    min_silence_sec: float = 0.30,
+) -> dict[str, Any]:
+    """Vectorized 25ms-window silence interval detector on float32 mono audio."""
+    win = int(sample_rate * 0.025)
+    n_win = len(audio_array) // win
+    if n_win == 0:
+        return {
+            "min_sessizlik_sn": min_silence_sec,
+            "kullanilan_esik_dbfs": -45.0,
+            "toplam_sessizlik_sayisi": 0,
+            "toplam_sessizlik_suresi_sn": 0.0,
+            "araliklar": [],
+        }
+
+    blocks = audio_array[: n_win * win].reshape((n_win, win))
+    rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+    dbfs = 20.0 * np.log10(rms + 1e-9)
+
+    active = dbfs[dbfs > -65.0]
+    if active.size > 0:
+        p90 = float(np.percentile(active, 90))
+        threshold = max(-52.0, min(-34.0, round(p90 - 20.0, 2)))
+    else:
+        threshold = -45.0
+
+    silent_mask = dbfs < threshold
+    min_windows = max(1, int(round(min_silence_sec / 0.025)))
+
+    intervals: list[dict[str, float]] = []
+    total_sec = 0.0
+    start_idx: int | None = None
+
+    for idx, is_silent in enumerate(silent_mask):
+        if is_silent and start_idx is None:
+            start_idx = idx
+        elif not is_silent and start_idx is not None:
+            if (idx - start_idx) >= min_windows:
+                s_sec = round(start_idx * 0.025, 3)
+                e_sec = round(idx * 0.025, 3)
+                dur = round(e_sec - s_sec, 3)
+                total_sec += dur
+                intervals.append({"baslangic": s_sec, "bitis": e_sec, "sure": dur})
+            start_idx = None
+
+    if start_idx is not None and (len(silent_mask) - start_idx) >= min_windows:
+        s_sec = round(start_idx * 0.025, 3)
+        e_sec = round(len(silent_mask) * 0.025, 3)
+        dur = round(e_sec - s_sec, 3)
+        total_sec += dur
+        intervals.append({"baslangic": s_sec, "bitis": e_sec, "sure": dur})
+
+    return {
+        "min_sessizlik_sn": min_silence_sec,
+        "kullanilan_esik_dbfs": threshold,
+        "toplam_sessizlik_sayisi": len(intervals),
+        "toplam_sessizlik_suresi_sn": round(total_sec, 3),
+        "araliklar": intervals,
+    }
+
+
+def analyze_action_peaks(
+    audio_array: np.ndarray,
+    sample_rate: int = 16000,
+) -> dict[str, Any]:
+    """Per-second RMS dBFS and 100ms sub-window peak energy analyzer for game/desktop audio."""
+    total_secs = int(math.ceil(len(audio_array) / float(sample_rate)))
+    if total_secs == 0:
+        return {"yuzdelikler": {}, "esikler": {}, "aksiyon_saniye_sayisi": 0, "saniye_bazli": []}
+
+    rms_list: list[float] = []
+    peak_list: list[float] = []
+    sub_win = int(sample_rate * 0.1)
+
+    for sec in range(total_secs):
+        seg = audio_array[sec * sample_rate : (sec + 1) * sample_rate]
+        if seg.size == 0:
+            rms_db = -90.0
+            peak_db = -90.0
+        else:
+            rms_val = float(np.sqrt(np.mean(seg * seg)))
+            rms_db = max(-90.0, 20.0 * math.log10(rms_val + 1e-9))
+
+            n_sub = seg.size // sub_win
+            if n_sub >= 1:
+                sub_blocks = seg[: n_sub * sub_win].reshape((n_sub, sub_win))
+                sub_rms = np.sqrt(np.mean(sub_blocks * sub_blocks, axis=1))
+                peak_db = max(-90.0, float(20.0 * math.log10(float(np.max(sub_rms)) + 1e-9)))
+            else:
+                peak_db = rms_db
+
+        rms_list.append(round(rms_db, 2))
+        peak_list.append(round(peak_db, 2))
+
+    rms_arr = np.array(rms_list, dtype=np.float32)
+    peak_arr = np.array(peak_list, dtype=np.float32)
+
+    percentiles = {
+        "rms_dbfs": {f"p{p}": round(float(np.percentile(rms_arr, p)), 2) for p in (25, 50, 75, 90, 95, 98)},
+        "peak_100ms_dbfs": {
+            f"p{p}": round(float(np.percentile(peak_arr, p)), 2) for p in (25, 50, 75, 90, 95, 98)
+        },
+    }
+
+    peak_thresh = round(max(percentiles["peak_100ms_dbfs"]["p90"], -30.0), 2)
+    rms_thresh = round(max(percentiles["rms_dbfs"]["p90"], -36.0), 2)
+
+    per_second: list[dict[str, Any]] = []
+    action_count = 0
+    for sec, (r_db, p_db) in enumerate(zip(rms_list, peak_list)):
+        is_peak = (p_db >= peak_thresh) or (r_db >= rms_thresh)
+        if is_peak:
+            action_count += 1
+        per_second.append(
+            {
+                "saniye": sec,
+                "zaman_damgasi": _mm_ss_floor(sec),
+                "rms_dbfs": r_db,
+                "peak_100ms_dbfs": p_db,
+                "aksiyon_piki": bool(is_peak),
+            }
+        )
+
+    return {
+        "yuzdelikler": percentiles,
+        "esikler": {"peak_100ms_dbfs": peak_thresh, "rms_dbfs": rms_thresh},
+        "aksiyon_saniye_sayisi": action_count,
+        "saniye_bazli": per_second,
+    }
+
+
+def extract_thumbnail(
+    video_path: Path,
+    output_jpg: Path,
+    duration_sec: float = 0.0,
+) -> Path | None:
+    """Extract a single preview thumbnail frame without copying or scanning the entire video."""
+    ffmpeg_bin, _ = ensure_ffmpeg_in_path()
+    output_jpg.parent.mkdir(parents=True, exist_ok=True)
+    seek_sec = min(15.0, max(0.0, duration_sec * 0.1)) if duration_sec > 2.0 else 0.0
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-v",
+        "error",
+        "-ss",
+        f"{seek_sec:.2f}",
+        "-i",
+        str(video_path.resolve()),
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=320:-1",
+        "-q:v",
+        "4",
+        str(output_jpg.resolve()),
+    ]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        creationflags=SUBPROCESS_FLAGS,
+    )
+    if res.returncode == 0 and output_jpg.is_file():
+        return output_jpg
+    return None
