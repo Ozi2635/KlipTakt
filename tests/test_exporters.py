@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+from pathlib import Path
+from unittest import mock
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from core.cancellation import OperationCancelled, ProcessController, set_active_controller
+from exporters import export_auxiliary_wavs, path_to_fcpxml_uri, path_to_premiere_uri
+from exporters.davinci_fcpxml import export_davinci_fcpxml
+from exporters.premiere_xml import _derive_xmeml_rate, export_premiere_xml
+
+
+def test_unicode_uri_encoding() -> None:
+    p = Path("C:/Kayıtlar/Видео 测试/clip 01.mp4")
+    fcpx = path_to_fcpxml_uri(p)
+    prem = path_to_premiere_uri(p)
+    assert fcpx.startswith("file:///")
+    assert prem.startswith("file://localhost/")
+    assert "%3a/" in prem.lower()
+    assert "%20" in fcpx and "%20" in prem
+    assert "测试" not in fcpx and "Видео" not in prem
+
+
+def test_derive_xmeml_rate() -> None:
+    assert _derive_xmeml_rate(30000, 1001) == (30, True)
+    assert _derive_xmeml_rate(60000, 1001) == (60, True)
+    assert _derive_xmeml_rate(60, 1) == (60, False)
+
+
+def _mock_media(fps_num: int = 60, fps_den: int = 1) -> dict:
+    fps_f = fps_num / fps_den
+    return {
+        "width": 1920,
+        "height": 1080,
+        "fps_num": fps_num,
+        "fps_den": fps_den,
+        "fps_float": fps_f,
+        "total_frames": int(round(60.0 * fps_f)),
+        "duration_sec": 60.0,
+        "audio_sources": 2,
+        "audio_channels": 2,
+        "audio_rate": 48000,
+        "ses_kanallari": [
+            {"akis_indeksi": 0, "kanal_no": 1, "ad": "Game", "channels": 2, "sample_rate": 48000, "bit_rate": 192000},
+            {"akis_indeksi": 1, "kanal_no": 2, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000},
+        ],
+    }
+
+
+def _mock_aux(tmp_path: Path) -> list[dict]:
+    wav = tmp_path / "mic.wav"
+    wav.write_bytes(b"0" * 2048)
+    return [
+        {
+            "asset_id": "r3",
+            "file_id": "file-aux-1",
+            "lane": -1,
+            "wav_path": wav,
+            "fcpxml_uri": path_to_fcpxml_uri(wav),
+            "premiere_uri": path_to_premiere_uri(wav),
+            "channels": 1,
+            "sample_rate": 48000,
+            "kanal_no": 2,
+            "etiket_adi": "Mikrofon",
+            "audio_role": "dialogue",
+        }
+    ]
+
+
+def test_export_davinci_fcpxml_lane_sync_and_split_screen_fit(tmp_path: Path) -> None:
+    video = tmp_path / "türkçe_видео.mp4"
+    video.write_bytes(b"v")
+    plan = {
+        "video_yolu": str(video),
+        "ses_kanallari": {"mikrofon_kanal_no": 2, "oyun_kanal_no": 1, "miks_kanal_no": None},
+        "klipler": [
+            {
+                "start_sec": 5.0,
+                "end_sec": 15.0,
+                "etiket": "Aksiyon",
+                "sebep": "Split scene",
+                "layout_type": "split_facecam",
+                "content_box": [200, 80, 840, 896],
+                "split_facecam": {
+                    "cam_box": [1500, 700, 360, 290],
+                    "corner": "bottom_right",
+                    "main_crop_x": 0.44,
+                    "top_height": 1416,
+                    "bottom_height": 500,
+                    "content_box": [200, 80, 840, 896],
+                },
+            },
+            {
+                "start_sec": 15.0,
+                "end_sec": 25.0,
+                "etiket": "Anlatim",
+                "sebep": "Screen fit",
+                "layout_type": "screen_fit",
+                "content_box": [0, 0, 1920, 1080],
+            },
+        ],
+    }
+    out_xml = tmp_path / "out.fcpxml"
+    with (
+        mock.patch("exporters.davinci_fcpxml.probe_timeline_media", return_value=_mock_media()),
+        mock.patch("exporters.davinci_fcpxml.detect_auxiliary_audio_tracks", return_value=[]),
+        mock.patch("exporters.davinci_fcpxml.export_auxiliary_wavs", return_value=_mock_aux(tmp_path)),
+    ):
+        export_davinci_fcpxml(plan, out_xml, vertical_9x16=True)
+
+    root = ET.fromstring(out_xml.read_text(encoding="utf-8").split("<!DOCTYPE fcpxml>\n", 1)[1])
+    assert root.attrib["version"] == "1.9"
+    spine_clips = root.findall(".//spine/asset-clip")
+    assert len(spine_clips) == 2
+
+    c0 = spine_clips[0]
+    children_tags = [el.tag for el in list(c0)]
+    assert children_tags.index("asset-clip") < children_tags.index("marker")
+    audio_child = next(el for el in c0.findall("asset-clip") if el.attrib.get("lane") == "-1")
+    assert audio_child.attrib["offset"] == c0.attrib["start"]
+    assert audio_child.attrib["start"] == c0.attrib["start"]
+    assert audio_child.attrib["duration"] == c0.attrib["duration"]
+    # 1416/500 parity checks
+    trim = c0.find("adjust-crop/trim-rect")
+    assert trim is not None and trim.attrib["bottom"] == "26.04"
+    v2 = next(el for el in c0.findall("asset-clip") if el.attrib.get("lane") == "1")
+    v2_t = v2.find("adjust-transform")
+    assert v2_t is not None and v2_t.attrib["position"] == "0 -36.98"
+
+    c1 = spine_clips[1]
+    assert c1.find("adjust-crop") is None
+    c1_t = c1.find("adjust-transform")
+    assert c1_t is not None
+    assert c1_t.attrib["position"] == "0 9.17"
+    assert c1_t.attrib["scale"] == "0.32 0.32"
+
+
+def test_export_premiere_xml_ntsc_links_and_split_screen_fit(tmp_path: Path) -> None:
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"v")
+    plan = {
+        "video_yolu": str(video),
+        "ses_kanallari": {"mikrofon_kanal_no": 2, "oyun_kanal_no": 1, "miks_kanal_no": None},
+        "klipler": [
+            {
+                "start_sec": 2.0,
+                "end_sec": 12.0,
+                "etiket": "Anlatim",
+                "sebep": "Split",
+                "layout_type": "split_facecam",
+                "split_facecam": {
+                    "cam_box": [1500, 700, 360, 290],
+                    "corner": "bottom_right",
+                    "main_crop_x": 0.44,
+                    "top_height": 1416,
+                    "bottom_height": 500,
+                    "content_box": [200, 80, 840, 896],
+                },
+            },
+            {
+                "start_sec": 12.0,
+                "end_sec": 22.0,
+                "etiket": "Anlatim",
+                "sebep": "Screen fit",
+                "layout_type": "screen_fit",
+                "content_box": [0, 0, 1920, 1080],
+            },
+        ],
+    }
+    out_xml = tmp_path / "out.xml"
+    with (
+        mock.patch("exporters.premiere_xml.probe_timeline_media", return_value=_mock_media(30000, 1001)),
+        mock.patch("exporters.premiere_xml.detect_auxiliary_audio_tracks", return_value=[]),
+        mock.patch("exporters.premiere_xml.export_auxiliary_wavs", return_value=_mock_aux(tmp_path)),
+    ):
+        export_premiere_xml(plan, out_xml, vertical_9x16=True)
+
+    root = ET.fromstring(out_xml.read_text(encoding="utf-8").split("<!DOCTYPE xmeml>\n", 1)[1])
+    assert root.attrib["version"] == "5"
+    assert root.findtext("sequence/rate/timebase") == "30"
+    assert root.findtext("sequence/rate/ntsc") == "TRUE"
+    v1_clip = root.find("sequence/media/video/track[1]/clipitem[1]")
+    assert v1_clip is not None
+    link_refs = [el.findtext("linkclipref") for el in v1_clip.findall("link")]
+    assert link_refs == ["clipitem-v1-1", "clipitem-a1-1", "clipitem-a2-1"]
+    assert "26.04" in ET.tostring(v1_clip, encoding="unicode")
+    v2_vert = root.findtext("sequence/media/video/track[2]/clipitem[1]/filter[2]/effect/parameter[2]/value/vert")
+    assert v2_vert == "0.3698"
+    v1_c2 = root.find("sequence/media/video/track[1]/clipitem[2]")
+    assert v1_c2 is not None
+    assert not any(el.findtext("effect/effectid") == "crop" for el in v1_c2.findall("filter"))
+    assert v1_c2.findtext("filter/effect/parameter[parameterid='scale']/value") == "31.64"
+    assert v1_c2.findtext("filter/effect/parameter[parameterid='center']/value/vert") == "-0.0917"
+
+
+def test_render_short_video_screen_fit_filter_chain(tmp_path: Path) -> None:
+    from core.shorts_ai import SelectedShortClip
+    from core.shorts_render import render_short_video
+    from core.smart_reframe import ReframeShot
+
+    captured: dict[str, list[str]] = {}
+
+    def _fake_run(cmd, work_dir, label, cwd=None, timeout_sec=1800):
+        captured["cmd"] = list(cmd)
+        (work_dir / "out_final.mp4").write_bytes(b"mp4")
+
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"v")
+    out = tmp_path / "out.mp4"
+    clip = SelectedShortClip("00:00:00", "00:00:10", 0.0, 10.0, "T", "D", "R")
+    shots = [ReframeShot(0.0, 10.5, 0.5, "screen_fit", content_box=(0, 0, 1920, 1080))]
+
+    with (
+        mock.patch("core.shorts_render.ensure_ffmpeg_in_path", return_value=("ffmpeg", "ffprobe")),
+        mock.patch("core.shorts_render._run_ffmpeg_safe", side_effect=_fake_run),
+    ):
+        render_short_video(
+            source_video=src,
+            clip=clip,
+            ass_subtitle_path=tmp_path / "missing.ass",
+            output_mp4_path=out,
+            burn_subtitles=False,
+            audio_stream_indices=[0],
+            reframe_shots=shots,
+        )
+
+    cmd = captured["cmd"]
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "crop=iw*0.70:ih*0.70:iw*0.15:ih*0.15" in fc
+    assert "gblur=sigma=36" in fc
+    assert "eq=brightness=-0.38:saturation=0.45" in fc
+    assert "scale=1080:608:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos" in fc
+    assert "pad=iw:ih+4:0:2:color=0x111111" in fc
+    assert "overlay=(W-w)/2:480" in fc
+
+
+def test_export_auxiliary_wavs_respects_cancellation(tmp_path: Path) -> None:
+    ctrl = ProcessController()
+    ctrl.cancel(stage="test")
+    set_active_controller(ctrl)
+    try:
+        with (
+            mock.patch("exporters.ensure_ffmpeg_in_path", return_value=("ffmpeg", "ffprobe")),
+            pytest.raises(OperationCancelled),
+        ):
+            export_auxiliary_wavs(
+                video_path=tmp_path / "v.mp4",
+                aux_tracks=[{"akis_indeksi": 1, "kanal_no": 2, "rol_dosya": "mikrofon", "etiket_adi": "Mikrofon", "audio_role": "dialogue", "channels": 1}],
+                output_dir=tmp_path,
+                exact_duration_sec=10.0,
+                reuse_wav=False,
+            )
+    finally:
+        set_active_controller(None)

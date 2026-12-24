@@ -30,7 +30,12 @@ from core.audio_analyzer import (
     detect_audio_tracks,
     probe_media,
 )
-from core.transcriber import WhisperTranscriber, load_wav_as_numpy
+from core.transcriber import (
+    TranscriptResult,
+    WhisperTranscriber,
+    build_transcript_cache_path,
+    load_wav_as_numpy,
+)
 
 
 @dataclass(frozen=True)
@@ -343,22 +348,42 @@ def analyze_video_for_rough_cut(
         game_energy = analyze_action_peaks(game_array, game_sr)
         check_cancelled("rough_cut", ctrl)
 
-        if progress_callback is not None:
-            progress_callback(0.26, "transcribing")
-
-        transcriber = WhisperTranscriber(model_name=model_name, device=device)
-
-        def _on_whisper_progress(ratio: float) -> None:
-            if progress_callback is not None:
-                progress_callback(0.26 + 0.54 * ratio, "transcribing")
-
-        tr_res = transcriber.transcribe_numpy(
-            audio_array=mic_array,
-            video_name=resolved_video.name,
+        tr_cache = build_transcript_cache_path(
+            video_path=resolved_video,
+            audio_stream_index=mic_idx,
             language=language,
+            model_name=model_name,
             initial_prompt=initial_prompt,
-            progress_callback=_on_whisper_progress,
         )
+        tr_res: TranscriptResult | None = None
+        if use_cache and tr_cache.is_file():
+            try:
+                cached_tr = TranscriptResult.load_json(tr_cache)
+                if cached_tr.segments or cached_tr.checked_with_retry:
+                    tr_res = cached_tr
+                    if progress_callback is not None:
+                        progress_callback(0.80, "cache_hit")
+            except Exception:
+                tr_res = None
+
+        if tr_res is None:
+            if progress_callback is not None:
+                progress_callback(0.26, "transcribing")
+
+            transcriber = WhisperTranscriber(model_name=model_name, device=device)
+
+            def _on_whisper_progress(ratio: float) -> None:
+                if progress_callback is not None:
+                    progress_callback(0.26 + 0.54 * ratio, "transcribing")
+
+            tr_res = transcriber.transcribe_numpy(
+                audio_array=mic_array,
+                video_name=resolved_video.name,
+                language=language,
+                initial_prompt=initial_prompt,
+                progress_callback=_on_whisper_progress,
+            )
+            tr_res.save_json(tr_cache)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
         if ctrl is not None and not work_dir.exists():

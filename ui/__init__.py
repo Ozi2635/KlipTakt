@@ -94,7 +94,8 @@ class UserSettings:
     shorts_wizard_completed: bool = False
     shorts_engine: str = "fast"  # "ollama" | "gemini" | "fast"
     shorts_style: str = "story"  # "story" | "montage"
-    framing_mode: str = "center"  # "center" | "podcast"
+    montage_game_profile: str = "generic"  # "generic" | "war_thunder"
+    framing_mode: str = "center"  # "center" | "podcast" | "split_facecam"
     shorts_output_mode: str = "mp4_davinci"  # "mp4_only" | "mp4_davinci" | "mp4_premiere" | "davinci_only" | "premiere_only"
     ollama_model: str = "qwen2.5:7b"
     gemini_api_key: str = ""

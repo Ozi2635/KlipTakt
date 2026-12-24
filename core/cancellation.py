@@ -8,11 +8,9 @@ import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime
 from typing import Optional
 
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_LOG_PATH = os.path.join(_PROJECT_ROOT, "logs", "klipTakt.log")
+from core.logging_utils import append_diag_log
 
 
 class OperationCancelled(Exception):
@@ -210,13 +208,7 @@ class ProcessController:
             eff = str(stage or self._cancelled_stage or self._current_stage or "unknown").strip()
             eff = eff.replace("\n", " ").replace("\r", " ")
 
-        try:
-            os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
-            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            with open(_LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(f"[{ts}] job_cancelled stage={eff}\n")
-        except Exception:
-            pass
+        append_diag_log(f"job_cancelled stage={eff}")
 
 
 _global_lock = threading.Lock()

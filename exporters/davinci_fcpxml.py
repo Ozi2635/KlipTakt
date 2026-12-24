@@ -215,21 +215,33 @@ def export_davinci_fcpxml(
             },
         )
 
-        # Optional 9:16 Split-Screen Facecam (2-layer: V1 main + V2 lane="1" facecam)
+        # Optional 9:16 Split-Screen Facecam (2-layer: V1 main 1416px + V2 lane="1" facecam 500px)
         split_info = clip.get("split_facecam") if vertical_9x16 else None
         crop_x_val = clip.get("crop_x")
         if split_info:
             src_w = max(1.0, float(media["width"]))
             src_h = max(1.0, float(media["height"]))
-            main_cx = float(split_info.get("main_crop_x", 0.5))
-            scaled_w = 1248.0 * (src_w / src_h)
+            top_h = float(split_info.get("top_height", 1416))
+            bot_h = float(split_info.get("bottom_height", 500))
+            bot_trim_pct = (bot_h / 1920.0) * 100.0
+            top_pos_y = ((1920.0 - top_h) / 2.0 / 1920.0) * 100.0
+            bot_pos_y = -((1920.0 - bot_h) / 2.0 / 1920.0) * 100.0
+
+            s_content = split_info.get("content_box") or clip.get("content_box")
+            if s_content and len(s_content) == 4:
+                rx, _, rw, _ = (float(v) for v in s_content)
+                main_cx = (rx + rw / 2.0) / src_w
+            else:
+                main_cx = float(split_info.get("main_crop_x", 0.5))
+
+            scaled_w = top_h * (src_w / src_h)
             main_pos_x = ((0.5 - main_cx) * scaled_w / 1920.0) * 100.0
             ac = ET.SubElement(asset_clip, "adjust-crop", {"mode": "trim"})
-            ET.SubElement(ac, "trim-rect", {"bottom": "35.00"})
+            ET.SubElement(ac, "trim-rect", {"bottom": f"{bot_trim_pct:.2f}"})
             ET.SubElement(
                 asset_clip,
                 "adjust-transform",
-                {"position": f"{main_pos_x:.2f} 17.50"},
+                {"position": f"{main_pos_x:.2f} {top_pos_y:.2f}"},
             )
 
             cam_x, cam_y, cam_w, cam_h = (float(v) for v in split_info["cam_box"])
@@ -237,7 +249,7 @@ def export_davinci_fcpxml(
             right_pct = max(0.0, ((src_w - (cam_x + cam_w)) / src_w) * 100.0)
             top_pct = max(0.0, (cam_y / src_h) * 100.0)
             bot_pct = max(0.0, ((src_h - (cam_y + cam_h)) / src_h) * 100.0)
-            cam_scale = max(1.0, max(1080.0 / max(1.0, cam_w), 672.0 / max(1.0, cam_h)))
+            cam_scale = max(1.0, max(1080.0 / max(1.0, cam_w), bot_h / max(1.0, cam_h)))
 
             cam_clip = ET.SubElement(
                 asset_clip,
@@ -268,9 +280,45 @@ def export_davinci_fcpxml(
                 cam_clip,
                 "adjust-transform",
                 {
-                    "position": "0 -32.50",
+                    "position": f"0 {bot_pos_y:.2f}",
                     "scale": f"{cam_scale:.2f} {cam_scale:.2f}",
                 },
+            )
+        elif vertical_9x16 and clip.get("layout_type") == "screen_fit":
+            src_w = max(1.0, float(media["width"]))
+            src_h = max(1.0, float(media["height"]))
+            c_box = clip.get("content_box")
+            base_scale = 1920.0 / src_h
+            # Full-width 16:9 card (1080x608) placed at y=480..1088 (center y=784 -> +9.17% upward in FCPXML)
+            card_pos_y = ((960.0 - (480.0 + 304.0)) / 1920.0) * 100.0
+            has_subcrop = False
+            if c_box and len(c_box) == 4:
+                rx, ry, rw, rh = (float(v) for v in c_box)
+                left_pct = max(0.0, (rx / src_w) * 100.0)
+                right_pct = max(0.0, ((src_w - (rx + rw)) / src_w) * 100.0)
+                top_pct = max(0.0, (ry / src_h) * 100.0)
+                bot_pct = max(0.0, ((src_h - (ry + rh)) / src_h) * 100.0)
+                if left_pct > 0.01 or right_pct > 0.01 or top_pct > 0.01 or bot_pct > 0.01:
+                    has_subcrop = True
+                    ac = ET.SubElement(asset_clip, "adjust-crop", {"mode": "trim"})
+                    ET.SubElement(
+                        ac,
+                        "trim-rect",
+                        {
+                            "left": f"{left_pct:.2f}",
+                            "right": f"{right_pct:.2f}",
+                            "top": f"{top_pct:.2f}",
+                            "bottom": f"{bot_pct:.2f}",
+                        },
+                    )
+                    fit_scale = min(1080.0 / max(1.0, rw), 608.0 / max(1.0, rh)) / base_scale
+            if not has_subcrop:
+                fit_scale = min(1080.0 / src_w, 608.0 / src_h) / base_scale
+            fit_scale = max(0.2, min(2.5, fit_scale))
+            ET.SubElement(
+                asset_clip,
+                "adjust-transform",
+                {"position": f"0 {card_pos_y:.2f}", "scale": f"{fit_scale:.2f} {fit_scale:.2f}"},
             )
         elif vertical_9x16 and crop_x_val is not None:
             cx = float(crop_x_val)

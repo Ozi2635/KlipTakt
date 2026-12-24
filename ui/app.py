@@ -13,7 +13,8 @@ import hashlib
 import os
 from pathlib import Path
 import sys
-import tempfile
+import threading
+import traceback
 from typing import Any
 
 # Ensure project root is on sys.path when launched via 'pythonw.exe ui\app.py'
@@ -45,51 +46,20 @@ from PySide6.QtWidgets import (
 )
 
 from core import CACHE_DIR, SUPPORTED_VIDEO_EXTENSIONS
-from core.cancellation import (
-    OperationCancelled,
-    ProcessController,
-    check_cancelled,
-    set_active_controller,
-)
+from core.cancellation import OperationCancelled, ProcessController
+from core.logging_utils import DIAG_LOG_PATH, append_crash_log
 from core.audio_analyzer import (
-    analyze_action_peaks,
     detect_audio_tracks,
     extract_thumbnail,
     probe_media,
 )
-from core.rough_cut import analyze_video_for_rough_cut, build_rough_cut_plan
-from core.shorts_ai import (
-    SelectedShortClip,
-    select_clips_fast_no_ai,
-    select_clips_gemini,
-    select_clips_ollama,
+from core.pipeline import (
+    RoughCutConfig,
+    ShortsConfig,
+    run_rough_cut_pipeline,
+    run_shorts_pipeline,
 )
-from core.shorts_montage import (
-    build_montage_nle_plan,
-    build_montage_sequences,
-    build_short_nle_plan,
-)
-from core.shorts_render import (
-    render_montage_video,
-    render_short_video,
-    save_short_metadata_txt,
-)
-from core.smart_reframe import (
-    compute_hybrid_split_shots,
-    compute_reframe_shots,
-    recommended_subtitle_margin_v,
-)
-from core.subtitle_gen import generate_ass_subtitles
-from core.transcriber import (
-    TranscriptResult,
-    build_transcript_cache_path,
-    extract_16k_mono_wav,
-    format_hh_mm_ss,
-    load_wav_as_numpy,
-    transcribe_in_subprocess,
-)
-from exporters.davinci_fcpxml import export_davinci_fcpxml
-from exporters.premiere_xml import export_premiere_xml
+from core.transcriber import format_hh_mm_ss
 from ui import DARK_GLASS_QSS, I18n, UserSettings
 from ui.settings_dialog import SettingsDialog
 from ui.shorts_wizard import ShortsWizardDialog
@@ -135,7 +105,7 @@ class MediaInspectWorker(QThread):
 
 
 class ProcessingWorker(QThread):
-    """Background QThread running either Rough Cut export or 3-engine Shorts generation."""
+    """Thin background QThread wrapper around headless core.pipeline functions."""
 
     progress = Signal(int, str, dict)
     completed = Signal(str, dict)
@@ -164,13 +134,60 @@ class ProcessingWorker(QThread):
         self.controller.cancel()
 
     def run(self) -> None:
-        set_active_controller(self.controller)
         try:
             self.controller.check_cancelled(self.mode)
             if self.mode == "rough_cut":
-                self._run_rough_cut()
+                cfg = RoughCutConfig(
+                    output_dir=self.settings.resolved_output_dir(),
+                    speech_lang=self.settings.speech_lang,
+                    hardware=self.settings.hardware,
+                    editor_format=self.settings.editor_format,
+                    cut_profile=self.settings.cut_profile,
+                    use_custom_cut=self.settings.use_custom_cut,
+                    custom_pad_start=self.settings.custom_pad_start,
+                    custom_pad_end=self.settings.custom_pad_end,
+                    custom_max_silence=self.settings.custom_max_silence,
+                    custom_merge_gap=self.settings.custom_merge_gap,
+                    custom_action_pre=self.settings.custom_action_pre,
+                    custom_action_post=self.settings.custom_action_post,
+                    custom_control_max=self.settings.custom_control_max,
+                    initial_prompt=self.settings.initial_prompt,
+                    mic_track=self.mic_track,
+                    game_track=self.game_track,
+                )
+                result = run_rough_cut_pipeline(
+                    video_path=self.video_path,
+                    config=cfg,
+                    controller=self.controller,
+                    progress_callback=self.progress.emit,
+                )
+                self.completed.emit("rough_cut", result)
             else:
-                self._run_shorts()
+                cfg_s = ShortsConfig(
+                    output_dir=self.settings.resolved_output_dir(),
+                    speech_lang=self.settings.speech_lang,
+                    hardware=self.settings.hardware,
+                    shorts_engine=self.settings.shorts_engine,
+                    shorts_style=self.settings.shorts_style,
+                    montage_game_profile=self.settings.montage_game_profile,
+                    framing_mode=self.settings.framing_mode,
+                    shorts_output_mode=self.settings.shorts_output_mode,
+                    ollama_model=self.settings.ollama_model,
+                    gemini_api_key=self.settings.resolved_gemini_key(),
+                    gemini_model=self.settings.gemini_model,
+                    initial_prompt=self.settings.initial_prompt,
+                    subtitle_margin_v=self.settings.subtitle_margin_v,
+                    txt_labels=self.txt_labels,
+                    mic_track=self.mic_track,
+                    game_track=self.game_track,
+                )
+                result = run_shorts_pipeline(
+                    video_path=self.video_path,
+                    config=cfg_s,
+                    controller=self.controller,
+                    progress_callback=self.progress.emit,
+                )
+                self.completed.emit("shorts", result)
         except OperationCancelled as exc:
             self.controller.cleanup_artifacts()
             self.controller.log_cancelled(exc.stage)
@@ -182,480 +199,6 @@ class ProcessingWorker(QThread):
                 self.cancelled.emit(self.controller.cancelled_stage)
             else:
                 self.failed.emit(str(exc))
-        finally:
-            set_active_controller(None)
-
-    def _run_rough_cut(self) -> None:
-        out_dir = self.settings.resolved_output_dir()
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        def _on_stage(ratio: float, stage_key: str) -> None:
-            status_map = {
-                "extracting_audio": "status_extracting_audio",
-                "analyzing_peaks": "status_analyzing_peaks",
-                "transcribing": "status_transcribing",
-                "cache_hit": "status_cache_hit",
-            }
-            self.progress.emit(
-                int(round(ratio * 78)),
-                status_map.get(stage_key, "status_transcribing"),
-                {},
-            )
-
-        _, analysis_data = analyze_video_for_rough_cut(
-            video_path=self.video_path,
-            mic_track=self.mic_track,
-            game_track=self.game_track,
-            language=self.settings.speech_lang,
-            model_name="large-v3",
-            device=self.settings.hardware,
-            initial_prompt=self.settings.initial_prompt,
-            use_cache=True,
-            progress_callback=_on_stage,
-        )
-
-        self.progress.emit(82, "status_planning", {})
-        custom_params: dict[str, float] | None = None
-        if self.settings.use_custom_cut:
-            custom_params = {
-                "pad_start": self.settings.custom_pad_start,
-                "pad_end": self.settings.custom_pad_end,
-                "max_silence": self.settings.custom_max_silence,
-                "merge_gap": self.settings.custom_merge_gap,
-                "action_pre": self.settings.custom_action_pre,
-                "action_post": self.settings.custom_action_post,
-                "control_max_duration": self.settings.custom_control_max,
-            }
-
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        plan_path = CACHE_DIR / f"{self.video_path.stem}_rough_plan.json"
-        plan = build_rough_cut_plan(
-            analysis_data=analysis_data,
-            output_plan_path=plan_path,
-            profile_key=self.settings.cut_profile,
-            custom_params=custom_params,
-        )
-
-        self.progress.emit(88, "status_exporting_xml", {})
-        check_cancelled("rough_cut_export", self.controller)
-        fmt = self.settings.editor_format
-        stem = self.video_path.stem
-
-        if fmt in {"davinci", "both"}:
-            fcpxml_out = out_dir / f"{stem}_rough_cut.fcpxml"
-            export_davinci_fcpxml(plan, fcpxml_out, reuse_wav=True)
-
-        if fmt in {"premiere", "both"}:
-            xml_out = out_dir / f"{stem}_premiere.xml"
-            export_premiere_xml(plan, xml_out, reuse_wav=True)
-
-        self.progress.emit(100, "status_exporting_xml", {})
-        summary = plan["ozet"]
-        self.completed.emit(
-            "rough_cut",
-            {
-                "clips": summary["klip_sayisi"],
-                "raw_min": f"{summary['ham_sure_dk']:.1f}",
-                "cut_min": f"{summary['kaba_kurgu_sure_dk']:.1f}",
-                "saved": f"{summary['kazanc_yuzde']:.0f}",
-                "output_dir": str(out_dir),
-            },
-        )
-
-    def _run_shorts(self) -> None:
-        out_dir = self.settings.resolved_output_dir()
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        probe = probe_media(self.video_path)
-        tracks = detect_audio_tracks(
-            self.video_path,
-            probe["ses_akislari"],
-            mic_override=self.mic_track,
-            game_override=self.game_track,
-            quick_scan=True,
-            duration_sec=float(probe["video"]["sure_sn"]),
-        )
-        mic_stream_idx = int(tracks["mikrofon_indeks"])
-        game_stream_idx = int(tracks["oyun_indeks"])
-
-        tr_cache = build_transcript_cache_path(
-            video_path=self.video_path,
-            audio_stream_index=mic_stream_idx,
-            language=self.settings.speech_lang,
-            model_name="large-v3",
-            initial_prompt=self.settings.initial_prompt,
-        )
-
-        engine = self.settings.shorts_engine
-        style = self.settings.shorts_style
-        out_mode = self.settings.shorts_output_mode
-        if out_mode not in (
-            "mp4_only",
-            "mp4_davinci",
-            "mp4_premiere",
-            "davinci_only",
-            "premiere_only",
-        ):
-            out_mode = "mp4_davinci"
-        want_mp4 = out_mode in ("mp4_only", "mp4_davinci", "mp4_premiere")
-        want_davinci = out_mode in ("mp4_davinci", "davinci_only")
-        want_premiere = out_mode in ("mp4_premiere", "premiere_only")
-        action_energy: dict[str, Any] | None = None
-        created_files: list[str] = []
-        mp4_count = 0
-        xml_count = 0
-        txt_count = 0
-
-        with tempfile.TemporaryDirectory(prefix="kliptakt_job_") as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            self.controller.register_temp_dir(str(tmp_path))
-            try:
-                if style == "montage":
-                    transcript: TranscriptResult | None = None
-                    if tr_cache.is_file():
-                        cached = TranscriptResult.load_json(tr_cache)
-                        if cached.segments or cached.checked_with_retry:
-                            transcript = cached
-                    if transcript is None and self.settings.shorts_engine != "fast":
-                        self.progress.emit(6, "status_extracting_audio", {})
-                        mic_wav = tmp_path / "shorts_mic_16k.wav"
-                        extract_16k_mono_wav(
-                            self.video_path, mic_wav, audio_stream_index=mic_stream_idx
-                        )
-                        self.progress.emit(14, "status_transcribing", {})
-                        transcript = transcribe_in_subprocess(
-                            wav_path=mic_wav,
-                            output_json_path=tr_cache,
-                            video_name=self.video_path.name,
-                            model_name="large-v3",
-                            device=self.settings.hardware,
-                            language=self.settings.speech_lang,
-                            initial_prompt=self.settings.initial_prompt,
-                            progress_callback=lambda r: self.progress.emit(
-                                14 + int(round(r * 26)), "status_transcribing", {}
-                            ),
-                        )
-
-                    self.progress.emit(42, "status_analyzing_peaks", {})
-                    game_wav = tmp_path / "shorts_game_16k.wav"
-                    extract_16k_mono_wav(
-                        self.video_path, game_wav, audio_stream_index=game_stream_idx
-                    )
-                    game_arr, game_sr = load_wav_as_numpy(game_wav)
-                    action_energy = analyze_action_peaks(game_arr, game_sr)
-
-                    self.progress.emit(54, "status_selecting_shorts", {})
-                    vid_info = probe["video"]
-                    sequences = build_montage_sequences(
-                        video_path=self.video_path,
-                        action_energy=action_energy,
-                        transcript=transcript,
-                        video_width=int(vid_info.get("genislik") or 1920),
-                        video_height=int(vid_info.get("yukseklik") or 1080),
-                        duration_sec=float(vid_info.get("sure_sn") or 0.0),
-                        target_min_sec=35.0,
-                        target_max_sec=50.0,
-                        max_montages=3,
-                        enable_visual_check=True,
-                        progress_callback=lambda r: self.progress.emit(
-                            54 + int(round(r * 20)), "status_selecting_shorts", {}
-                        ),
-                    )
-                    check_cancelled("shorts_montage", self.controller)
-                    if not sequences:
-                        self.progress.emit(100, "status_selecting_shorts", {})
-                        self.completed.emit(
-                            "shorts",
-                            {"count": 0, "output_dir": str(out_dir)},
-                        )
-                        return
-
-                    total = len(sequences)
-                    stem = self.video_path.stem
-                    status_step = "status_rendering_short" if want_mp4 else "status_exporting_xml"
-                    for idx, seq in enumerate(sequences, start=1):
-                        check_cancelled("shorts_render", self.controller)
-                        pct = 75 + int(round(((idx - 1) / total) * 24))
-                        self.progress.emit(
-                            pct,
-                            status_step,
-                            {"current": idx, "total": total} if want_mp4 else {},
-                        )
-                        out_mp4 = out_dir / f"{stem}_montage_{idx:02d}.mp4"
-                        out_txt = out_dir / f"{stem}_montage_{idx:02d}.txt"
-
-                        if want_mp4:
-                            render_montage_video(
-                                source_video=self.video_path,
-                                hits=seq.hits,
-                                output_mp4_path=out_mp4,
-                                audio_stream_indices=[game_stream_idx, mic_stream_idx],
-                                tmp_dir=tmp_path,
-                            )
-                            created_files.append(out_mp4.name)
-                            mp4_count += 1
-
-                        summary_clip = SelectedShortClip(
-                            start_str=format_hh_mm_ss(seq.window_start_sec),
-                            end_str=format_hh_mm_ss(seq.window_end_sec),
-                            start_sec=seq.window_start_sec,
-                            end_sec=seq.window_start_sec + seq.total_duration_sec,
-                            title=seq.title,
-                            description=seq.description,
-                            reason=seq.reason,
-                        )
-                        save_short_metadata_txt(
-                            clip=summary_clip,
-                            txt_path=out_txt,
-                            labels=self.txt_labels,
-                        )
-                        created_files.append(out_txt.name)
-                        txt_count += 1
-
-                        if want_davinci or want_premiere:
-                            nle_plan = build_montage_nle_plan(self.video_path, seq, tracks)
-                            if want_davinci:
-                                fcpxml_path = out_dir / f"{stem}_montage_{idx:02d}.fcpxml"
-                                export_davinci_fcpxml(
-                                    nle_plan,
-                                    fcpxml_path,
-                                    reuse_wav=True,
-                                    vertical_9x16=True,
-                                )
-                                created_files.append(fcpxml_path.name)
-                                xml_count += 1
-                            if want_premiere:
-                                xml_path = out_dir / f"{stem}_montage_{idx:02d}.xml"
-                                export_premiere_xml(
-                                    nle_plan,
-                                    xml_path,
-                                    reuse_wav=True,
-                                    vertical_9x16=True,
-                                )
-                                created_files.append(xml_path.name)
-                                xml_count += 1
-
-                    self.progress.emit(
-                        100,
-                        status_step,
-                        {"current": total, "total": total} if want_mp4 else {},
-                    )
-                    self.completed.emit(
-                        "shorts",
-                        {
-                            "count": total,
-                            "mp4_count": mp4_count,
-                            "xml_count": xml_count,
-                            "txt_count": txt_count,
-                            "files": created_files,
-                            "output_mode": out_mode,
-                            "output_dir": str(out_dir),
-                        },
-                    )
-                    return
-
-                transcript: TranscriptResult | None = None
-                if tr_cache.is_file():
-                    cached = TranscriptResult.load_json(tr_cache)
-                    if cached.segments or cached.checked_with_retry:
-                        self.progress.emit(45, "status_cache_hit", {})
-                        transcript = cached
-
-                if transcript is None:
-                    self.progress.emit(6, "status_extracting_audio", {})
-                    mic_wav = tmp_path / "shorts_mic_16k.wav"
-                    extract_16k_mono_wav(self.video_path, mic_wav, audio_stream_index=mic_stream_idx)
-
-                    self.progress.emit(14, "status_transcribing", {})
-                    # Always run faster-whisper in isolated child process so 100% of VRAM is freed
-                    # immediately upon completion before Ollama loads its LLM on 4-6 GB GPUs!
-                    transcript = transcribe_in_subprocess(
-                        wav_path=mic_wav,
-                        output_json_path=tr_cache,
-                        video_name=self.video_path.name,
-                        model_name="large-v3",
-                        device=self.settings.hardware,
-                        language=self.settings.speech_lang,
-                        initial_prompt=self.settings.initial_prompt,
-                        progress_callback=lambda r: self.progress.emit(
-                            14 + int(round(r * 38)), "status_transcribing", {}
-                        ),
-                    )
-
-                if engine == "fast" or not transcript.segments:
-                    self.progress.emit(54, "status_analyzing_peaks", {})
-                    game_wav = tmp_path / "shorts_game_16k.wav"
-                    extract_16k_mono_wav(self.video_path, game_wav, audio_stream_index=game_stream_idx)
-                    game_arr, game_sr = load_wav_as_numpy(game_wav)
-                    action_energy = analyze_action_peaks(game_arr, game_sr)
-
-                self.progress.emit(58, "status_selecting_shorts", {})
-                check_cancelled("shorts_select", self.controller)
-                if not transcript.segments:
-                    clips = select_clips_fast_no_ai(
-                        transcript=transcript,
-                        action_energy=action_energy,
-                        min_duration=35,
-                        max_duration=50,
-                    )
-                elif engine == "ollama":
-                    clips = select_clips_ollama(
-                        transcript=transcript,
-                        model_name=self.settings.ollama_model,
-                        min_duration=35,
-                        max_duration=50,
-                        progress_callback=lambda r: self.progress.emit(
-                            58 + int(round(r * 16)), "status_selecting_shorts", {}
-                        ),
-                    )
-                elif engine == "gemini":
-                    clips = select_clips_gemini(
-                        transcript=transcript,
-                        api_key=self.settings.resolved_gemini_key(),
-                        model_name=self.settings.gemini_model,
-                        min_duration=35,
-                        max_duration=50,
-                        progress_callback=lambda r: self.progress.emit(
-                            58 + int(round(r * 16)), "status_selecting_shorts", {}
-                        ),
-                    )
-                else:
-                    clips = select_clips_fast_no_ai(
-                        transcript=transcript,
-                        action_energy=action_energy,
-                        min_duration=35,
-                        max_duration=50,
-                    )
-
-                check_cancelled("shorts_select", self.controller)
-                if not clips:
-                    self.progress.emit(100, "status_selecting_shorts", {})
-                    self.completed.emit(
-                        "shorts",
-                        {"count": 0, "output_dir": str(out_dir)},
-                    )
-                    return
-
-                total = len(clips)
-                stem = self.video_path.stem
-                status_step = "status_rendering_short" if want_mp4 else "status_exporting_xml"
-                for idx, clip in enumerate(clips, start=1):
-                    check_cancelled("shorts_render", self.controller)
-                    pct = 75 + int(round(((idx - 1) / total) * 24))
-                    self.progress.emit(
-                        pct,
-                        status_step,
-                        {"current": idx, "total": total} if want_mp4 else {},
-                    )
-
-                    out_mp4 = out_dir / f"{stem}_shorts_{idx:02d}.mp4"
-                    out_txt = out_dir / f"{stem}_shorts_{idx:02d}.txt"
-
-                    reframe_shots = None
-                    vid_info = probe["video"]
-                    src_w = int(vid_info.get("genislik") or 1920)
-                    src_h = int(vid_info.get("yukseklik") or 1080)
-
-                    if self.settings.framing_mode == "split_facecam":
-                        reframe_shots = compute_hybrid_split_shots(
-                            video_path=self.video_path,
-                            start_sec=clip.start_sec,
-                            end_sec=clip.end_sec,
-                            src_width=src_w,
-                            src_height=src_h,
-                        )
-                    elif self.settings.framing_mode == "podcast":
-                        reframe_shots = compute_reframe_shots(
-                            video_path=self.video_path,
-                            start_sec=clip.start_sec,
-                            end_sec=clip.end_sec,
-                            src_width=src_w,
-                            src_height=src_h,
-                            framing_mode="podcast",
-                        )
-
-                    check_cancelled("shorts_render", self.controller)
-                    eff_margin_v = recommended_subtitle_margin_v(
-                        reframe_shots, self.settings.subtitle_margin_v
-                    )
-
-                    if want_mp4:
-                        # Pure ASCII temporary ASS filename avoids libass filter escaping issues
-                        ass_path = tmp_path / f"sub_clip_{idx:02d}.ass"
-                        line_count = generate_ass_subtitles(
-                            transcript=transcript,
-                            clip_start_sec=clip.start_sec,
-                            clip_end_sec=clip.end_sec,
-                            ass_path=ass_path,
-                            margin_v=eff_margin_v,
-                        )
-                        render_short_video(
-                            source_video=self.video_path,
-                            clip=clip,
-                            ass_subtitle_path=ass_path,
-                            output_mp4_path=out_mp4,
-                            burn_subtitles=line_count > 0,
-                            audio_stream_indices=[game_stream_idx, mic_stream_idx],
-                            reframe_shots=reframe_shots,
-                        )
-                        created_files.append(out_mp4.name)
-                        mp4_count += 1
-
-                    save_short_metadata_txt(
-                        clip=clip,
-                        txt_path=out_txt,
-                        labels=self.txt_labels,
-                    )
-                    created_files.append(out_txt.name)
-                    txt_count += 1
-
-                    if want_davinci or want_premiere:
-                        nle_plan = build_short_nle_plan(
-                            self.video_path,
-                            clip,
-                            tracks,
-                            reframe_shots=reframe_shots,
-                        )
-                        if want_davinci:
-                            fcpxml_path = out_dir / f"{stem}_shorts_{idx:02d}.fcpxml"
-                            export_davinci_fcpxml(
-                                nle_plan,
-                                fcpxml_path,
-                                reuse_wav=True,
-                                vertical_9x16=True,
-                            )
-                            created_files.append(fcpxml_path.name)
-                            xml_count += 1
-                        if want_premiere:
-                            xml_path = out_dir / f"{stem}_shorts_{idx:02d}.xml"
-                            export_premiere_xml(
-                                nle_plan,
-                                xml_path,
-                                reuse_wav=True,
-                                vertical_9x16=True,
-                            )
-                            created_files.append(xml_path.name)
-                            xml_count += 1
-            finally:
-                self.controller.unregister_temp_dir(str(tmp_path))
-
-        self.progress.emit(
-            100,
-            status_step,
-            {"current": total, "total": total} if want_mp4 else {},
-        )
-        self.completed.emit(
-            "shorts",
-            {
-                "count": len(clips),
-                "mp4_count": mp4_count,
-                "xml_count": xml_count,
-                "txt_count": txt_count,
-                "files": created_files,
-                "output_mode": out_mode,
-                "output_dir": str(out_dir),
-            },
-        )
 
 
 class TrackPickerDialog(QDialog):
@@ -1594,6 +1137,12 @@ class KlipTaktWindow(QMainWindow):
                 else:
                     self.lbl_done_summary.setText(self.i18n.t("done_shorts", count=count))
 
+            if result.get("ai_fallback_reason"):
+                cur_txt = self.lbl_done_summary.text()
+                self.lbl_done_summary.setText(
+                    f"{cur_txt}\n{self.i18n.t('shorts_ai_fallback_notice')}"
+                )
+
         self.bottom_stack.setCurrentIndex(2)
 
     def _on_worker_failed(self, err_msg: str) -> None:
@@ -1618,11 +1167,43 @@ class KlipTaktWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
 
+def _install_exception_hooks(app: QApplication, i18n: I18n) -> None:
+    """Log unhandled main-thread and background-thread exceptions so pythonw.exe never crashes silently."""
+    def _handle_main_exception(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        append_crash_log("main_thread", tb_text)
+        try:
+            if QApplication.instance() is not None:
+                QMessageBox.critical(
+                    None,
+                    i18n.t("error_title"),
+                    i18n.t("error_unexpected_crash", log_path=str(DIAG_LOG_PATH)),
+                )
+        except Exception:
+            pass
+
+    def _handle_thread_exception(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is not None and issubclass(args.exc_type, SystemExit):
+            return
+        tb_text = "".join(
+            traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        )
+        t_name = args.thread.name if args.thread is not None else "unknown"
+        append_crash_log(f"thread:{t_name}", tb_text)
+
+    sys.excepthook = _handle_main_exception
+    threading.excepthook = _handle_thread_exception
+
+
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("KlipTakt")
     app.setStyleSheet(DARK_GLASS_QSS)
     win = KlipTaktWindow()
+    _install_exception_hooks(app, win.i18n)
     win.show()
     return app.exec()
 

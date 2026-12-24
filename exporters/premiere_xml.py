@@ -128,6 +128,8 @@ def export_premiere_xml(
                 "label": label,
                 "reason": reason,
                 "crop_x": raw_clip.get("crop_x"),
+                "layout_type": raw_clip.get("layout_type"),
+                "content_box": raw_clip.get("content_box"),
                 "split_facecam": raw_clip.get("split_facecam"),
             }
         )
@@ -232,14 +234,25 @@ def export_premiere_xml(
         ET.SubElement(ci, "out").text = str(c["out"])
         _attach_video_file_node(ci)
 
-        # Optional 9:16 Split-Screen Facecam (V1 main crop) or Podcast horizontal reframe
+        # Optional 9:16 Split-Screen Facecam (V1 main 1416px), screen_fit, or Podcast horizontal reframe
         split_info = c.get("split_facecam") if vertical_9x16 else None
         crop_x_val = c.get("crop_x")
         if split_info:
             src_w = max(1.0, float(media["width"]))
             src_h = max(1.0, float(media["height"]))
-            main_cx = float(split_info.get("main_crop_x", 0.5))
-            scaled_w = 1248.0 * (src_w / src_h)
+            top_h = float(split_info.get("top_height", 1416))
+            bot_h = float(split_info.get("bottom_height", 500))
+            bot_trim_pct = (bot_h / 1920.0) * 100.0
+            top_pos_y_norm = (1920.0 - top_h) / 2.0 / 1920.0
+
+            s_content = split_info.get("content_box") or c.get("content_box")
+            if s_content and len(s_content) == 4:
+                rx, _, rw, _ = (float(v) for v in s_content)
+                main_cx = (rx + rw / 2.0) / src_w
+            else:
+                main_cx = float(split_info.get("main_crop_x", 0.5))
+
+            scaled_w = top_h * (src_w / src_h)
             main_horiz = (0.5 - main_cx) * (scaled_w / 1080.0)
 
             cf = ET.SubElement(ci, "filter")
@@ -252,7 +265,7 @@ def export_premiere_xml(
             cp = ET.SubElement(ce, "parameter")
             ET.SubElement(cp, "parameterid").text = "bottom"
             ET.SubElement(cp, "name").text = "Bottom"
-            ET.SubElement(cp, "value").text = "35"
+            ET.SubElement(cp, "value").text = f"{bot_trim_pct:.2f}"
 
             flt = ET.SubElement(ci, "filter")
             eff = ET.SubElement(flt, "effect")
@@ -266,7 +279,61 @@ def export_premiere_xml(
             ET.SubElement(prm, "name").text = "Center"
             val_el = ET.SubElement(prm, "value")
             ET.SubElement(val_el, "horiz").text = f"{main_horiz:.4f}"
-            ET.SubElement(val_el, "vert").text = "-0.1750"
+            ET.SubElement(val_el, "vert").text = f"{-top_pos_y_norm:.4f}"
+        elif vertical_9x16 and c.get("layout_type") == "screen_fit":
+            src_w = max(1.0, float(media["width"]))
+            src_h = max(1.0, float(media["height"]))
+            c_box = c.get("content_box")
+            base_scale = 1920.0 / src_h
+            # Full-width 16:9 card (1080x608) placed at y=480..1088 (center y=784 -> -0.0917 upward in XMEML)
+            card_vert = -(960.0 - (480.0 + 304.0)) / 1920.0
+            has_subcrop = False
+            if c_box and len(c_box) == 4:
+                rx, ry, rw, rh = (float(v) for v in c_box)
+                left_pct = max(0.0, (rx / src_w) * 100.0)
+                right_pct = max(0.0, ((src_w - (rx + rw)) / src_w) * 100.0)
+                top_pct = max(0.0, (ry / src_h) * 100.0)
+                bot_pct = max(0.0, ((src_h - (ry + rh)) / src_h) * 100.0)
+                if left_pct > 0.01 or right_pct > 0.01 or top_pct > 0.01 or bot_pct > 0.01:
+                    has_subcrop = True
+                    cf = ET.SubElement(ci, "filter")
+                    ce = ET.SubElement(cf, "effect")
+                    ET.SubElement(ce, "name").text = "Crop"
+                    ET.SubElement(ce, "effectid").text = "crop"
+                    ET.SubElement(ce, "effectcategory").text = "transform"
+                    ET.SubElement(ce, "effecttype").text = "filter"
+                    ET.SubElement(ce, "mediatype").text = "video"
+                    for pid, pname, pval in (
+                        ("left", "Left", left_pct),
+                        ("right", "Right", right_pct),
+                        ("top", "Top", top_pct),
+                        ("bottom", "Bottom", bot_pct),
+                    ):
+                        cp = ET.SubElement(ce, "parameter")
+                        ET.SubElement(cp, "parameterid").text = pid
+                        ET.SubElement(cp, "name").text = pname
+                        ET.SubElement(cp, "value").text = f"{pval:.2f}"
+                    fit_scale = min(1080.0 / max(1.0, rw), 608.0 / max(1.0, rh)) / base_scale
+            if not has_subcrop:
+                fit_scale = min(1080.0 / src_w, 608.0 / src_h) / base_scale
+            fit_scale_pct = max(20.0, min(250.0, fit_scale * 100.0))
+            flt = ET.SubElement(ci, "filter")
+            eff = ET.SubElement(flt, "effect")
+            ET.SubElement(eff, "name").text = "Basic Motion"
+            ET.SubElement(eff, "effectid").text = "basic"
+            ET.SubElement(eff, "effectcategory").text = "motion"
+            ET.SubElement(eff, "effecttype").text = "motion"
+            ET.SubElement(eff, "mediatype").text = "video"
+            sp = ET.SubElement(eff, "parameter")
+            ET.SubElement(sp, "parameterid").text = "scale"
+            ET.SubElement(sp, "name").text = "Scale"
+            ET.SubElement(sp, "value").text = f"{fit_scale_pct:.2f}"
+            cp_c = ET.SubElement(eff, "parameter")
+            ET.SubElement(cp_c, "parameterid").text = "center"
+            ET.SubElement(cp_c, "name").text = "Center"
+            val_el = ET.SubElement(cp_c, "value")
+            ET.SubElement(val_el, "horiz").text = "0"
+            ET.SubElement(val_el, "vert").text = f"{card_vert:.4f}"
         elif vertical_9x16 and crop_x_val is not None:
             cx = float(crop_x_val)
             if abs(cx - 0.5) > 0.005:
@@ -306,12 +373,14 @@ def export_premiere_xml(
             if not split_info:
                 continue
             idx = c["idx"]
+            bot_h = float(split_info.get("bottom_height", 500))
+            bot_pos_y_norm = (1920.0 - bot_h) / 2.0 / 1920.0
             cam_x, cam_y, cam_w, cam_h = (float(v) for v in split_info["cam_box"])
             left_pct = max(0.0, (cam_x / src_w) * 100.0)
             right_pct = max(0.0, ((src_w - (cam_x + cam_w)) / src_w) * 100.0)
             top_pct = max(0.0, (cam_y / src_h) * 100.0)
             bot_pct = max(0.0, ((src_h - (cam_y + cam_h)) / src_h) * 100.0)
-            cam_scale_pct = max(100.0, max(1080.0 / max(1.0, cam_w), 672.0 / max(1.0, cam_h)) * 100.0)
+            cam_scale_pct = max(100.0, max(1080.0 / max(1.0, cam_w), bot_h / max(1.0, cam_h)) * 100.0)
 
             ci2 = ET.SubElement(v2_track, "clipitem", {"id": f"clipitem-v2-{idx}"})
             ET.SubElement(ci2, "masterclipid").text = "masterclip-video-main"
@@ -359,7 +428,7 @@ def export_premiere_xml(
             ET.SubElement(cp_c, "name").text = "Center"
             val_c = ET.SubElement(cp_c, "value")
             ET.SubElement(val_c, "horiz").text = "0"
-            ET.SubElement(val_c, "vert").text = "0.3250"
+            ET.SubElement(val_c, "vert").text = f"{bot_pos_y_norm:.4f}"
 
     # ---------------- AUDIO SECTION (A1 = Game/Video Audio, A2 = Synced Mic WAV, ...) ----------------
     audio_sec = ET.SubElement(seq_media, "audio")

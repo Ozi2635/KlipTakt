@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from fractions import Fraction
-import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 from typing import Any
 import urllib.parse
 
 from core import SUBPROCESS_FLAGS, ensure_ffmpeg_in_path
-from core.audio_analyzer import volumedetect_stream
+from core.audio_analyzer import probe_media, volumedetect_stream
+from core.cancellation import (
+    OperationCancelled,
+    check_cancelled,
+    get_active_controller,
+    wait_proc_cancellable,
+)
 
 
 def path_to_fcpxml_uri(path: Path) -> str:
@@ -47,86 +53,41 @@ def path_to_premiere_uri(path: Path) -> str:
 
 
 def probe_timeline_media(video_path: Path) -> dict[str, Any]:
-    """Read exact rational FPS, frame count, and audio stream metadata via ffprobe."""
-    _, ffprobe_bin = ensure_ffmpeg_in_path()
-    cmd = [
-        ffprobe_bin,
-        "-v",
-        "error",
-        "-show_format",
-        "-show_streams",
-        "-of",
-        "json",
-        str(video_path.resolve()),
-    ]
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-        creationflags=SUBPROCESS_FLAGS,
-    )
-    data = json.loads(res.stdout)
+    """Read exact rational FPS, frame count, and audio stream metadata via shared core.audio_analyzer.probe_media."""
+    probed = probe_media(video_path)
+    video_info = probed.get("video", {})
+    raw_streams = probed.get("ses_akislari", [])
 
-    duration_sec = float(data.get("format", {}).get("duration", 0.0))
-    width = 1920
-    height = 1080
-    fps_frac = Fraction(60, 1)
-    nb_frames: int | None = None
-
-    audio_streams: list[dict[str, Any]] = []
-    audio_order = 0
-    for s in data.get("streams", []):
-        ctype = s.get("codec_type")
-        if ctype == "video":
-            width = int(s.get("width") or 1920)
-            height = int(s.get("height") or 1080)
-            rate_str = s.get("r_frame_rate") or s.get("avg_frame_rate") or "60/1"
-            if "/" in str(rate_str):
-                num_s, den_s = str(rate_str).split("/", 1)
-                if int(den_s) > 0:
-                    fps_frac = Fraction(int(num_s), int(den_s))
-            else:
-                fps_frac = Fraction(str(rate_str)).limit_denominator(10000)
-            if s.get("nb_frames"):
-                try:
-                    nb_frames = int(s["nb_frames"])
-                except (TypeError, ValueError):
-                    pass
-        elif ctype == "audio":
-            br_raw = s.get("bit_rate")
-            try:
-                br = int(br_raw) if br_raw is not None else 0
-            except (TypeError, ValueError):
-                br = 0
-            audio_streams.append(
-                {
-                    "akis_indeksi": audio_order,
-                    "kanal_no": audio_order + 1,
-                    "stream_index": s.get("index"),
-                    "ad": (s.get("tags") or {}).get("name") or f"Track{audio_order + 1}",
-                    "channels": int(s.get("channels") or 2),
-                    "sample_rate": int(s.get("sample_rate") or 48000),
-                    "bit_rate": br,
-                }
-            )
-            audio_order += 1
-
-    fps_float = float(fps_frac)
-    if nb_frames is None or nb_frames <= 0:
+    fps_num = int(video_info.get("fps_num") or 60)
+    fps_den = int(video_info.get("fps_den") or 1)
+    fps_float = fps_num / max(1, fps_den)
+    duration_sec = float(video_info.get("sure_sn") or 0.0)
+    nb_frames = int(video_info.get("nb_frames") or 0)
+    if nb_frames <= 0:
         nb_frames = max(1, int(round(duration_sec * fps_float)))
+
+    audio_streams = [
+        {
+            "akis_indeksi": int(s["akis_indeksi"]),
+            "kanal_no": int(s["kanal_no"]),
+            "stream_index": s.get("stream_index"),
+            "ad": s.get("ad") or f"Track{int(s['kanal_no'])}",
+            "channels": int(s.get("channels") or 2),
+            "sample_rate": int(s.get("sample_rate") or 48000),
+            "bit_rate": int(s.get("bit_rate") or 0),
+        }
+        for s in raw_streams
+    ]
 
     audio_sources = max(1, len(audio_streams))
     audio_channels = int(audio_streams[0]["channels"]) if audio_streams else 2
     audio_rate = int(audio_streams[0]["sample_rate"]) if audio_streams else 48000
 
     return {
-        "width": width,
-        "height": height,
-        "fps_num": fps_frac.numerator,
-        "fps_den": fps_frac.denominator,
+        "width": int(video_info.get("genislik") or 1920),
+        "height": int(video_info.get("yukseklik") or 1080),
+        "fps_num": fps_num,
+        "fps_den": fps_den,
         "fps_float": fps_float,
         "total_frames": nb_frames,
         "duration_sec": duration_sec if duration_sec > 0 else (nb_frames / fps_float),
@@ -233,9 +194,11 @@ def export_auxiliary_wavs(
     """Export each active auxiliary audio stream as a frame-accurate 48kHz PCM WAV matching video length."""
     ffmpeg_bin, _ = ensure_ffmpeg_in_path()
     output_dir.mkdir(parents=True, exist_ok=True)
+    ctrl = get_active_controller()
 
     exported: list[dict[str, Any]] = []
     for i, track in enumerate(aux_tracks):
+        check_cancelled("export_wav", ctrl)
         wav_name = f"{video_path.stem}_track{track['kanal_no']}_{track['rol_dosya']}.wav"
         wav_path = (output_dir / wav_name).resolve()
 
@@ -262,7 +225,47 @@ def export_auxiliary_wavs(
                 str(track["channels"]),
                 str(wav_path),
             ]
-            subprocess.run(cmd, check=True, creationflags=SUBPROCESS_FLAGS)
+            work_dir = Path(tempfile.mkdtemp(prefix="kliptakt_wav_"))
+            err_log = work_dir / "ffmpeg_wav_err.log"
+            if ctrl is not None:
+                ctrl.register_temp_dir(str(work_dir))
+                ctrl.register_in_progress_file(str(wav_path))
+            try:
+                with open(err_log, "wb") as ef:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=ef,
+                        creationflags=SUBPROCESS_FLAGS,
+                    )
+                    if ctrl is not None:
+                        ctrl.register_proc(proc)
+                    try:
+                        ret = wait_proc_cancellable(
+                            proc,
+                            stage="export_wav",
+                            controller=ctrl,
+                        )
+                    except OperationCancelled:
+                        raise
+                    finally:
+                        if ctrl is not None:
+                            ctrl.unregister_proc(proc)
+                if ret != 0:
+                    err_tail = (
+                        err_log.read_text(encoding="utf-8", errors="replace")[-1200:]
+                        if err_log.is_file()
+                        else ""
+                    )
+                    raise RuntimeError(
+                        f"FFmpeg auxiliary WAV export failed (exit {ret}, {wav_name}):\n{err_tail}"
+                    )
+                if ctrl is not None:
+                    ctrl.unregister_in_progress_file(str(wav_path))
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                if ctrl is not None and not work_dir.exists():
+                    ctrl.unregister_temp_dir(str(work_dir))
 
         exported.append(
             {

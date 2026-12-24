@@ -146,11 +146,13 @@ def render_short_video(
         if layout == "screen_fit":
             return [
                 f"[{src_label}]split=2[sbg{idx}][sfg{idx}]",
-                f"[sbg{idx}]scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"
-                f"crop=1080:1920:(iw-1080)/2:(ih-1920)/2,gblur=sigma=24,"
-                f"eq=brightness=-0.22:saturation=0.7[fbg{idx}]",
-                f"[sfg{idx}]{content_crop}scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[ffg{idx}]",
-                f"[fbg{idx}][ffg{idx}]overlay=(W-w)/2:(H-h)/2,setsar=1[{out_label}]",
+                f"[sbg{idx}]crop=iw*0.70:ih*0.70:iw*0.15:ih*0.15,"
+                f"scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop=1080:1920:(iw-1080)/2:(ih-1920)/2,gblur=sigma=36,"
+                f"eq=brightness=-0.38:saturation=0.45[fbg{idx}]",
+                f"[sfg{idx}]scale=1080:608:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,"
+                f"pad=iw:ih+4:0:2:color=0x111111[ffg{idx}]",
+                f"[fbg{idx}][ffg{idx}]overlay=(W-w)/2:480,setsar=1[{out_label}]",
             ]
         return [
             f"[{src_label}]scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"

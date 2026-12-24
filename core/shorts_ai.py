@@ -8,7 +8,6 @@ Also provides GPU/VRAM hardware inspection and Ollama management for the Shorts 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -20,13 +19,14 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-from core import PROJECT_ROOT, SUBPROCESS_FLAGS
+from core import SUBPROCESS_FLAGS
 from core.cancellation import OperationCancelled, check_cancelled
+from core.logging_utils import DIAG_LOG_PATH, append_diag_log
 from core.transcriber import TranscriptResult, WordTimestamp, format_hh_mm_ss
 
 OLLAMA_BASE_URL = "http://localhost:11434"
-DIAG_LOG_PATH = PROJECT_ROOT / "logs" / "klipTakt.log"
-_SENT_END_PUNCT = (".", "?", "!", "…", "。", "？", "！")
+_REAL_SENT_END_PUNCT = (".", "?", "!", "。", "？", "！")
+_SENT_END_PUNCT = _REAL_SENT_END_PUNCT + ("…",)
 _DEPENDENT_START_WORDS = {
     "çünkü", "fakat", "ama", "yani", "ancak", "lakin", "dolayısıyla",
     "because", "but", "however", "so", "therefore", "though", "although",
@@ -42,13 +42,7 @@ def _is_dependent_start_word(text: str) -> bool:
 
 def _log_shorts_diag(entry: str) -> None:
     """Append a single diagnostic line to logs/klipTakt.log."""
-    try:
-        DIAG_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with open(DIAG_LOG_PATH, "a", encoding="utf-8") as lf:
-            lf.write(f"{ts} {entry}\n")
-    except OSError:
-        pass
+    append_diag_log(entry)
 
 
 @dataclass
@@ -178,6 +172,16 @@ def _deduplicate_overlapping_clips(clips: list[SelectedShortClip]) -> list[Selec
 def _is_sentence_end_word(text: str) -> bool:
     cleaned = text.strip().rstrip("\"'”’»)]")
     return bool(cleaned) and cleaned.endswith(_SENT_END_PUNCT)
+
+
+def _is_real_sentence_end_word(text: str) -> bool:
+    """Return True only for a real sentence-ending punctuation mark, excluding ellipses."""
+    cleaned = text.strip().rstrip("\"'”’»)]")
+    if not cleaned:
+        return False
+    if cleaned.endswith("...") or cleaned.endswith("…"):
+        return False
+    return cleaned.endswith(_REAL_SENT_END_PUNCT)
 
 
 def _flatten_transcript_words(transcript: TranscriptResult) -> list[WordTimestamp]:
@@ -317,23 +321,26 @@ def snap_clip_to_sentence_boundaries(
                 pulled_sent = k
         last_idx = pulled_sent if (pulled_sent is not None and (words[pulled_sent].end - new_start) >= min_dur * 0.7) else last_within
 
-    # If ending mid-sentence, FIRST trim trailing fragment back to the last completed
-    # sentence end within 4.5s (if remaining duration >= min(min_dur, 20.0)).
-    # Only if none exists within 4.5s, try advancing cleanly to the next sentence end.
-    if not _is_sentence_end_word(words[last_idx].word):
+    # If ending mid-sentence OR trailing with an ellipsis/incomplete 1-3 word fragment
+    # (e.g. "...görmüştük. Şim—" / "...görmüştük. Şim..."), trim back to the last real
+    # completed sentence end. Keep scanning until BOTH >3 words AND >4.5s have passed.
+    # Only if none exists, try advancing cleanly to the next sentence end.
+    if not _is_real_sentence_end_word(words[last_idx].word):
         trimmed_back: int | None = None
         end_w_end = words[last_idx].end
         min_keep_dur = min(min_dur, 20.0)
         for k in range(last_idx - 1, first_idx - 1, -1):
-            if end_w_end - words[k].end > 4.5:
+            words_after = last_idx - k
+            time_after = end_w_end - words[k].end
+            if words_after > 3 and time_after > 4.5:
                 break
-            if _is_sentence_end_word(words[k].word):
+            if _is_real_sentence_end_word(words[k].word):
                 if (words[k].end - new_start) >= min_keep_dur:
                     trimmed_back = k
                 break
         if trimmed_back is not None:
             last_idx = trimmed_back
-        else:
+        elif not _is_sentence_end_word(words[last_idx].word):
             for k in range(last_idx + 1, len(words)):
                 cand_dur = words[k].end - new_start
                 if cand_dur > max_dur:
@@ -370,26 +377,54 @@ def _parse_raw_clip_items(
     transcript: TranscriptResult,
     min_duration: int = 35,
     max_duration: int = 50,
+    window_start_sec: float | None = None,
+    window_end_sec: float | None = None,
+    stats: dict[str, int] | None = None,
 ) -> list[SelectedShortClip]:
     raw_min = 12.0 if transcript.duration_sec < 30.0 else 18.0
     raw_max = 80.0
     parsed: list[SelectedShortClip] = []
 
+    def _bump(key: str) -> None:
+        if stats is not None:
+            stats[key] = stats.get(key, 0) + 1
+
     for item in raw_items:
         if not isinstance(item, dict):
+            _bump("parse_err")
             continue
         try:
             raw_start = item.get("start") if item.get("start") is not None else item.get("baslangic")
             raw_end = item.get("end") if item.get("end") is not None else item.get("bitis")
             if raw_start is None or raw_end is None:
+                _bump("parse_err")
                 continue
-            s_sec = max(0.0, parse_timestamp_to_seconds(raw_start))
-            e_sec = min(transcript.duration_sec, parse_timestamp_to_seconds(raw_end))
+            s_sec = parse_timestamp_to_seconds(raw_start)
+            e_sec = parse_timestamp_to_seconds(raw_end)
         except (ValueError, TypeError):
+            _bump("parse_err")
+            continue
+
+        # Auto-correct window-relative timestamps produced by local LLMs on offset chunks
+        if window_start_sec is not None and window_start_sec >= 60.0:
+            win_span = (
+                (window_end_sec - window_start_sec)
+                if window_end_sec is not None
+                else 300.0
+            )
+            if 0.0 <= s_sec < win_span and 0.0 < e_sec <= win_span + 15.0 and e_sec > s_sec:
+                s_sec += window_start_sec
+                e_sec += window_start_sec
+
+        s_sec = max(0.0, s_sec)
+        e_sec = min(transcript.duration_sec, e_sec)
+        if e_sec <= s_sec:
+            _bump("dur_rejected")
             continue
 
         dur = e_sec - s_sec
         if dur < raw_min or dur > raw_max:
+            _bump("dur_rejected")
             continue
 
         title = str(item.get("title") or item.get("baslik") or "Shorts").strip()
@@ -413,6 +448,9 @@ def _parse_raw_clip_items(
         )
         if 22.0 <= snapped.duration_sec <= 59.2:
             parsed.append(snapped)
+            _bump("accepted")
+        else:
+            _bump("snap_rejected")
     return parsed
 
 
@@ -427,6 +465,9 @@ def select_clips_ollama(
     max_duration: int = 50,
     base_url: str = OLLAMA_BASE_URL,
     progress_callback: Callable[[float], None] | None = None,
+    action_energy: dict[str, Any] | None = None,
+    action_energy_provider: Callable[[], dict[str, Any] | None] | None = None,
+    on_fallback: Callable[[str], None] | None = None,
 ) -> list[SelectedShortClip]:
     """Analyze transcript in 5-minute (300s) chunks with 1-minute (60s) overlap via Ollama JSON Schema.
     Automatically falls back to select_clips_fast_no_ai on connection/timeout/JSON error or 0 valid clips.
@@ -449,6 +490,12 @@ def select_clips_ollama(
 
     all_candidates: list[SelectedShortClip] = []
     raw_count = 0
+    reject_stats: dict[str, int] = {
+        "parse_err": 0,
+        "dur_rejected": 0,
+        "snap_rejected": 0,
+        "accepted": 0,
+    }
     last_reason = "no_valid_clips"
     spoken_lang = transcript.language or "auto"
 
@@ -478,7 +525,7 @@ def select_clips_ollama(
             "format": OLLAMA_CLIP_JSON_SCHEMA,
             "stream": False,
             "keep_alive": 0 if is_last else "3m",
-            "options": {"temperature": 0.25, "num_ctx": 4096},
+            "options": {"temperature": 0.25, "num_ctx": 8192},
         }
 
         req = urllib.request.Request(
@@ -511,7 +558,15 @@ def select_clips_ollama(
             if isinstance(items, list):
                 raw_count += len(items)
                 all_candidates.extend(
-                    _parse_raw_clip_items(items, transcript, min_duration, max_duration)
+                    _parse_raw_clip_items(
+                        items,
+                        transcript,
+                        min_duration,
+                        max_duration,
+                        window_start_sec=w_start,
+                        window_end_sec=w_end,
+                        stats=reject_stats,
+                    )
                 )
         except json.JSONDecodeError:
             last_reason = "llm_json_error"
@@ -522,18 +577,32 @@ def select_clips_ollama(
     check_cancelled("shorts_ai_ollama")
     clips = _deduplicate_overlapping_clips(all_candidates)
     if clips:
-        _log_shorts_diag(f"ai_ok engine=ollama clips={len(clips)}")
+        _log_shorts_diag(
+            f"ai_ok engine=ollama clips={len(clips)} raw_candidates={raw_count} "
+            f"parse_err={reject_stats['parse_err']} dur_rej={reject_stats['dur_rejected']} "
+            f"snap_rej={reject_stats['snap_rejected']}"
+        )
         return clips
 
+    eff_energy = (
+        action_energy
+        if action_energy is not None
+        else (action_energy_provider() if action_energy_provider is not None else None)
+    )
     fallback = select_clips_fast_no_ai(
         transcript=transcript,
+        action_energy=eff_energy,
         min_duration=min_duration,
         max_duration=max_duration,
         progress_callback=progress_callback,
     )
     _log_shorts_diag(
-        f"ai_fallback engine=ollama reason={last_reason} raw_candidates={raw_count} fallback_clips={len(fallback)}"
+        f"ai_fallback engine=ollama reason={last_reason} raw_candidates={raw_count} "
+        f"parse_err={reject_stats['parse_err']} dur_rej={reject_stats['dur_rejected']} "
+        f"snap_rej={reject_stats['snap_rejected']} fallback_clips={len(fallback)}"
     )
+    if on_fallback is not None:
+        on_fallback(last_reason)
     return fallback
 
 
@@ -548,6 +617,9 @@ def select_clips_gemini(
     min_duration: int = 35,
     max_duration: int = 50,
     progress_callback: Callable[[float], None] | None = None,
+    action_energy: dict[str, Any] | None = None,
+    action_energy_provider: Callable[[], dict[str, Any] | None] | None = None,
+    on_fallback: Callable[[str], None] | None = None,
 ) -> list[SelectedShortClip]:
     """Select strong 35-50s Shorts clips using google-genai with automatic fallback models.
     Automatically falls back to select_clips_fast_no_ai on API/JSON/timeout error or 0 valid clips.
@@ -555,16 +627,33 @@ def select_clips_gemini(
     if not transcript.segments:
         return []
 
+    reject_stats: dict[str, int] = {
+        "parse_err": 0,
+        "dur_rejected": 0,
+        "snap_rejected": 0,
+        "accepted": 0,
+    }
+
     def _fallback(reason: str, raw_candidates: int = 0) -> list[SelectedShortClip]:
+        eff_energy = (
+            action_energy
+            if action_energy is not None
+            else (action_energy_provider() if action_energy_provider is not None else None)
+        )
         fb = select_clips_fast_no_ai(
             transcript=transcript,
+            action_energy=eff_energy,
             min_duration=min_duration,
             max_duration=max_duration,
             progress_callback=progress_callback,
         )
         _log_shorts_diag(
-            f"ai_fallback engine=gemini reason={reason} raw_candidates={raw_candidates} fallback_clips={len(fb)}"
+            f"ai_fallback engine=gemini reason={reason} raw_candidates={raw_candidates} "
+            f"parse_err={reject_stats['parse_err']} dur_rej={reject_stats['dur_rejected']} "
+            f"snap_rej={reject_stats['snap_rejected']} fallback_clips={len(fb)}"
         )
+        if on_fallback is not None:
+            on_fallback(reason)
         return fb
 
     if not api_key or not api_key.strip():
@@ -610,11 +699,6 @@ def select_clips_gemini(
         candidate_models: list[str] = []
         for m in (
             model_name.strip(),
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash",
-            "gemini-3.5-flash-lite",
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
             "gemini-2.0-flash",
@@ -682,12 +766,22 @@ def select_clips_gemini(
         return _fallback("gemini_error")
 
     clips = _deduplicate_overlapping_clips(
-        _parse_raw_clip_items(raw_list, transcript, min_duration, max_duration)
+        _parse_raw_clip_items(
+            raw_list,
+            transcript,
+            min_duration,
+            max_duration,
+            stats=reject_stats,
+        )
     )
     if progress_callback is not None:
         progress_callback(1.0)
     if clips:
-        _log_shorts_diag(f"ai_ok engine=gemini clips={len(clips)}")
+        _log_shorts_diag(
+            f"ai_ok engine=gemini clips={len(clips)} raw_candidates={len(raw_list)} "
+            f"parse_err={reject_stats['parse_err']} dur_rej={reject_stats['dur_rejected']} "
+            f"snap_rej={reject_stats['snap_rejected']}"
+        )
         return clips
     return _fallback("no_valid_clips", raw_candidates=len(raw_list))
 

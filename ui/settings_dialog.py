@@ -218,6 +218,20 @@ class SettingsDialog(QDialog):
         self._select_combo_data(self.combo_shorts_style, self.settings.shorts_style)
         form_shorts.addRow(self.i18n.t("lbl_shorts_style"), self.combo_shorts_style)
 
+        self.combo_montage_game_profile = QComboBox()
+        self.combo_montage_game_profile.addItem(
+            self.i18n.t("game_profile_generic"), "generic"
+        )
+        self.combo_montage_game_profile.addItem(
+            self.i18n.t("game_profile_war_thunder"), "war_thunder"
+        )
+        self._select_combo_data(
+            self.combo_montage_game_profile, self.settings.montage_game_profile
+        )
+        form_shorts.addRow(
+            self.i18n.t("lbl_montage_game_profile"), self.combo_montage_game_profile
+        )
+
         self.combo_framing_mode = QComboBox()
         self.combo_framing_mode.addItem(
             self.i18n.t("shorts_framing_menu_center"), "center"
@@ -399,6 +413,9 @@ class SettingsDialog(QDialog):
         self.settings.custom_control_max = round(self.sp_control_max.value(), 1)
 
         self.settings.shorts_style = str(self.combo_shorts_style.currentData() or "story")
+        self.settings.montage_game_profile = str(
+            self.combo_montage_game_profile.currentData() or "generic"
+        )
         self.settings.framing_mode = str(self.combo_framing_mode.currentData() or "center")
         self.settings.shorts_output_mode = str(
             self.combo_shorts_output.currentData() or "mp4_davinci"

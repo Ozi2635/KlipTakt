@@ -74,8 +74,8 @@ def recommended_subtitle_margin_v(
     """Choose a safe .ass MarginV so subtitles never cover facecam or low faces."""
     if not shots:
         return default_margin_v
-    if any(s.layout_type == "split_facecam" for s in shots):
-        # Right above the 500px bottom facecam + 4px divider
+    if any(s.layout_type in ("split_facecam", "screen_fit") for s in shots):
+        # Safe zone: right above 500px bottom facecam (Type B) and cleanly below 16:9 card (y=480..1088, Type C)
         return max(int(default_margin_v), 555)
     if any(s.face_low for s in shots):
         return max(int(default_margin_v), 760)
@@ -290,6 +290,27 @@ def _decode_clip_frames(
     ]
 
 
+def _ensure_face_safe_cx(
+    cx: float,
+    face_left: float,
+    face_right: float,
+    min_cx: float,
+    max_cx: float,
+    crop_w_norm: float,
+    margin_ratio: float = 0.12,
+) -> float:
+    """Keep a single speaker's face box strictly inside the 9:16 crop with inner edge margin."""
+    half_crop = crop_w_norm / 2.0
+    margin = margin_ratio * crop_w_norm
+    lo_safe = face_right - half_crop + margin
+    hi_safe = face_left + half_crop - margin
+    if lo_safe <= hi_safe:
+        cx = max(lo_safe, min(hi_safe, cx))
+    else:
+        cx = 0.5 * (face_left + face_right)
+    return _clamp_cx(cx, min_cx, max_cx)
+
+
 def analyze_frames_for_reframe(
     frames_rgb: list[np.ndarray],
     src_width: int,
@@ -301,7 +322,8 @@ def analyze_frames_for_reframe(
     face_detector: Callable[[np.ndarray], list[tuple[int, int, int, int]]] | None = None,
 ) -> list[ReframeShot]:
     """Compute hard-cut horizontal crop shots for Podcast mode.
-    Includes instant min_hold reset on hard scene cuts and static/tiny web-poster filtering.
+    Includes instant min_hold reset on hard scene cuts, static/tiny web-poster filtering,
+    and expanded deadzone + outlier rejection + face-edge safety lock for single-speaker scenes.
     """
     dur = round(max(0.1, float(clip_duration)), 3)
     if not frames_rgb or src_width <= src_height:
@@ -312,126 +334,243 @@ def analyze_frames_for_reframe(
         return [ReframeShot(0.0, dur, 0.5)]
 
     min_cx, max_cx = _crop_center_bounds(src_width, src_height)
+    crop_w_norm = min(1.0, (src_height * (9.0 / 16.0)) / float(src_width))
+    half_crop = crop_w_norm / 2.0
+    single_deadzone = max(deadzone, 0.22 * crop_w_norm)
+    edge_margin = 0.12 * crop_w_norm
     window_len = max(2, int(round(sample_fps * 0.6)))  # ~0.6s sliding window
+
+    # Pre-partition frames into hard scene segments and cache detections once per frame
+    all_boxes: list[list[tuple[int, int, int, int]]] = []
+    scene_ranges: list[tuple[int, int]] = []
+    seg_start = 0
+    for idx, frame in enumerate(frames_rgb):
+        check_cancelled("smart_reframe")
+        if idx > 0 and _is_scene_cut(frames_rgb[idx - 1], frame):
+            scene_ranges.append((seg_start, idx))
+            seg_start = idx
+        all_boxes.append(detector(frame))
+    scene_ranges.append((seg_start, len(frames_rgb)))
 
     tracks: list[dict] = []
     active_cx = _clamp_cx(0.5, min_cx, max_cx)
     last_switch_t = -min_hold_sec
     decisions: list[tuple[float, float, bool]] = []  # (t_cur, crop_x, face_low)
 
-    for idx, frame in enumerate(frames_rgb):
-        check_cancelled("smart_reframe")
-        t_cur = min(dur, idx / float(sample_fps))
-        fh, fw, _ = frame.shape
+    for s_i, e_i in scene_ranges:
+        # Classify scene: single-speaker if >= 70% of frames with faces contain only 1 valid face
+        detected_frames = 0
+        single_face_frames = 0
+        for fi in range(s_i, e_i):
+            fh_i = frames_rgb[fi].shape[0]
+            valid_count = sum(1 for (_, _, _, bh) in all_boxes[fi] if (bh / float(max(1, fh_i))) >= 0.14)
+            if valid_count >= 1:
+                detected_frames += 1
+                if valid_count == 1:
+                    single_face_frames += 1
+        is_single_speaker_scene = (
+            detected_frames > 0 and (single_face_frames / float(detected_frames)) >= 0.70
+        )
 
-        scene_cut = idx > 0 and _is_scene_cut(frames_rgb[idx - 1], frame)
-        if scene_cut:
-            # Immediately reset tracking and min_hold so new scenes snap on frame 0
-            tracks.clear()
-            last_switch_t = t_cur - min_hold_sec
+        # Per-scene state (instant hard-cut reset of min_hold and speaker tracking)
+        tracks.clear()
+        primary_cx: float | None = None
+        primary_h_ratio: float | None = None
+        pending_outlier: dict | None = None
 
-        boxes = detector(frame)
-        busy_ui = _is_high_text_ui_screen(frame)
+        for idx in range(s_i, e_i):
+            check_cancelled("smart_reframe")
+            frame = frames_rgb[idx]
+            t_cur = min(dur, idx / float(sample_fps))
+            fh, fw, _ = frame.shape
+            scene_cut = idx == s_i and idx > 0
+            if scene_cut:
+                last_switch_t = t_cur - min_hold_sec
 
-        frame_candidates: list[tuple[float, float, float]] = []  # (clamped_cx, activity, cy)
-        used_tracks: set[int] = set()
+            boxes = all_boxes[idx]
+            busy_ui = _is_high_text_ui_screen(frame)
 
-        for box in boxes:
-            x, y, bw, bh = box
-            h_ratio = bh / float(max(1, fh))
-            # Reject tiny background / thumbnail faces outright
-            if h_ratio < 0.14:
-                continue
+            # Each candidate: (clamped_cx, activity, raw_cy, raw_cx, face_left, face_right, h_ratio)
+            frame_candidates: list[tuple[float, float, float, float, float, float, float]] = []
+            used_tracks: set[int] = set()
 
-            raw_cx = (x + bw / 2.0) / float(max(1, fw))
-            raw_cy = (y + bh / 2.0) / float(max(1, fh))
-            cx = _clamp_cx(raw_cx, min_cx, max_cx)
-            patch = _extract_mouth_patch(frame, box)
-
-            best_ti: int | None = None
-            best_dist = 0.15
-            for ti, tr in enumerate(tracks):
-                if ti in used_tracks:
+            for box in boxes:
+                x, y, bw, bh = box
+                h_ratio = bh / float(max(1, fh))
+                # Reject tiny background / thumbnail faces outright
+                if h_ratio < 0.14:
                     continue
-                d = abs(raw_cx - tr["raw_cx"])
-                if d < best_dist:
-                    best_dist = d
-                    best_ti = ti
 
-            if best_ti is not None:
-                tr = tracks[best_ti]
-                used_tracks.add(best_ti)
-                diff = 0.0
-                if patch is not None and tr["patch"] is not None:
-                    diff = float(np.mean(np.abs(patch - tr["patch"])))
-                tr["raw_cx"] = raw_cx
-                tr["cx"] = cx
-                tr["patch"] = patch
-                tr["last_seen"] = idx
-                tr["history"].append(diff)
-                if len(tr["history"]) > window_len:
-                    tr["history"].pop(0)
-                act = float(sum(tr["history"]) / len(tr["history"]))
+                raw_cx = (x + bw / 2.0) / float(max(1, fw))
+                raw_cy = (y + bh / 2.0) / float(max(1, fh))
+                face_left = max(0.0, x / float(max(1, fw)))
+                face_right = min(1.0, (x + bw) / float(max(1, fw)))
+                cx = _clamp_cx(raw_cx, min_cx, max_cx)
+                patch = _extract_mouth_patch(frame, box)
+
+                best_ti: int | None = None
+                best_dist = 0.15
+                for ti, tr in enumerate(tracks):
+                    if ti in used_tracks:
+                        continue
+                    d = abs(raw_cx - tr["raw_cx"])
+                    if d < best_dist:
+                        best_dist = d
+                        best_ti = ti
+
+                if best_ti is not None:
+                    tr = tracks[best_ti]
+                    used_tracks.add(best_ti)
+                    diff = 0.0
+                    if patch is not None and tr["patch"] is not None:
+                        diff = float(np.mean(np.abs(patch - tr["patch"])))
+                    tr["raw_cx"] = raw_cx
+                    tr["cx"] = cx
+                    tr["patch"] = patch
+                    tr["last_seen"] = idx
+                    tr["history"].append(diff)
+                    if len(tr["history"]) > window_len:
+                        tr["history"].pop(0)
+                    act = float(sum(tr["history"]) / len(tr["history"]))
+                else:
+                    tracks.append(
+                        {
+                            "raw_cx": raw_cx,
+                            "cx": cx,
+                            "patch": patch,
+                            "history": [0.0],
+                            "last_seen": idx,
+                        }
+                    )
+                    used_tracks.add(len(tracks) - 1)
+                    act = 0.0
+
+                # Filter static poster faces on dense browser/UI B-roll screens
+                if h_ratio < 0.19 and busy_ui and act < 0.6:
+                    continue
+
+                frame_candidates.append((cx, act, raw_cy, raw_cx, face_left, face_right, h_ratio))
+
+            stale_cutoff = idx - int(round(sample_fps * 2.0))
+            tracks = [tr for tr in tracks if tr["last_seen"] >= stale_cutoff]
+
+            is_first_of_scene = idx == s_i
+            target_cx = active_cx
+            cur_face_low = False
+
+            if is_single_speaker_scene:
+                active_cand: tuple[float, float, float, float, float, float, float] | None = None
+                if frame_candidates:
+                    if primary_cx is None or primary_h_ratio is None:
+                        active_cand = max(frame_candidates, key=lambda item: item[6])
+                        primary_cx = active_cand[3]
+                        primary_h_ratio = active_cand[6]
+                    else:
+                        near_primary = [c for c in frame_candidates if abs(c[3] - primary_cx) <= 0.20]
+                        far_outliers = [c for c in frame_candidates if abs(c[3] - primary_cx) > 0.20]
+                        if near_primary:
+                            pending_outlier = None
+                            active_cand = min(near_primary, key=lambda c: (abs(c[3] - primary_cx), -c[6]))
+                            primary_cx = 0.8 * primary_cx + 0.2 * active_cand[3]
+                            primary_h_ratio = 0.8 * primary_h_ratio + 0.2 * active_cand[6]
+                        elif far_outliers:
+                            cand = max(far_outliers, key=lambda item: item[6])
+                            size_ok = cand[6] >= primary_h_ratio * 0.72
+                            if (
+                                size_ok
+                                and pending_outlier is not None
+                                and abs(cand[3] - pending_outlier["raw_cx"]) <= 0.12
+                                and (idx - pending_outlier["last_idx"]) <= 1
+                            ):
+                                pending_outlier["last_idx"] = idx
+                                pending_outlier["raw_cx"] = cand[3]
+                                if (t_cur - pending_outlier["start_t"]) >= 0.5:
+                                    active_cand = cand
+                                    primary_cx = cand[3]
+                                    primary_h_ratio = cand[6]
+                                    pending_outlier = None
+                            elif size_ok:
+                                pending_outlier = {
+                                    "raw_cx": cand[3],
+                                    "start_t": t_cur,
+                                    "last_idx": idx,
+                                }
+                            else:
+                                pending_outlier = None
+                else:
+                    pending_outlier = None
+
+                if active_cand is not None:
+                    cand_cx, _, cand_cy, cand_raw_cx, f_left, f_right, _ = active_cand
+                    cur_face_low = cand_cy >= 0.55
+                    safe_cx = _ensure_face_safe_cx(
+                        cand_cx,
+                        f_left,
+                        f_right,
+                        min_cx,
+                        max_cx,
+                        crop_w_norm,
+                        margin_ratio=0.12,
+                    )
+                    edge_breach = (
+                        f_left < (active_cx - half_crop + edge_margin)
+                        or f_right > (active_cx + half_crop - edge_margin)
+                    )
+                    if is_first_of_scene or edge_breach:
+                        target_cx = safe_cx
+                    elif abs(cand_raw_cx - active_cx) >= single_deadzone and (t_cur - last_switch_t) >= min_hold_sec:
+                        target_cx = safe_cx
+                    else:
+                        target_cx = active_cx
+                elif is_first_of_scene:
+                    target_cx = 0.5
+                else:
+                    # Keep steady on transient missed/rejected outlier frames
+                    target_cx = active_cx
+
+                if is_first_of_scene:
+                    active_cx = round(target_cx, 4)
+                    last_switch_t = t_cur
+                elif abs(target_cx - active_cx) >= 0.005:
+                    active_cx = round(target_cx, 4)
+                    last_switch_t = t_cur
             else:
-                tracks.append(
-                    {
-                        "raw_cx": raw_cx,
-                        "cx": cx,
-                        "patch": patch,
-                        "history": [0.0],
-                        "last_seen": idx,
-                    }
-                )
-                used_tracks.add(len(tracks) - 1)
-                act = 0.0
+                if len(frame_candidates) == 0:
+                    if is_first_of_scene or (t_cur - last_switch_t) >= min_hold_sec:
+                        target_cx = 0.5
+                elif len(frame_candidates) == 1:
+                    cand_cx, _, cand_cy, _, _, _, _ = frame_candidates[0]
+                    cur_face_low = cand_cy >= 0.55
+                    if is_first_of_scene:
+                        target_cx = cand_cx
+                    elif abs(cand_cx - active_cx) >= deadzone and (t_cur - last_switch_t) >= min_hold_sec:
+                        target_cx = cand_cx
+                else:
+                    best_cx, best_act, best_cy, _, _, _, _ = max(
+                        frame_candidates, key=lambda item: item[1]
+                    )
+                    cur_face_low = best_cy >= 0.55
+                    cur_act = 0.0
+                    for cx_i, act_i, _, _, _, _, _ in frame_candidates:
+                        if abs(cx_i - active_cx) < deadzone * 2.0:
+                            cur_act = max(cur_act, act_i)
+                    if is_first_of_scene:
+                        target_cx = best_cx
+                    elif (
+                        (t_cur - last_switch_t) >= min_hold_sec
+                        and abs(best_cx - active_cx) >= deadzone
+                        and best_act > (cur_act * 1.15 + 0.5)
+                    ):
+                        target_cx = best_cx
 
-            # Filter static poster faces on dense browser/UI B-roll screens
-            if h_ratio < 0.19 and busy_ui and act < 0.6:
-                continue
+                if is_first_of_scene:
+                    active_cx = round(target_cx, 4)
+                    last_switch_t = t_cur
+                elif abs(target_cx - active_cx) >= deadzone:
+                    active_cx = round(target_cx, 4)
+                    last_switch_t = t_cur
 
-            frame_candidates.append((cx, act, raw_cy))
-
-        stale_cutoff = idx - int(round(sample_fps * 2.0))
-        tracks = [tr for tr in tracks if tr["last_seen"] >= stale_cutoff]
-
-        is_first_of_scene = idx == 0 or scene_cut
-        target_cx = active_cx
-        cur_face_low = False
-
-        if len(frame_candidates) == 0:
-            if is_first_of_scene or (t_cur - last_switch_t) >= min_hold_sec:
-                target_cx = 0.5
-        elif len(frame_candidates) == 1:
-            cand_cx, _, cand_cy = frame_candidates[0]
-            cur_face_low = cand_cy >= 0.55
-            if is_first_of_scene:
-                target_cx = cand_cx
-            elif abs(cand_cx - active_cx) >= deadzone and (t_cur - last_switch_t) >= min_hold_sec:
-                target_cx = cand_cx
-        else:
-            best_cx, best_act, best_cy = max(frame_candidates, key=lambda item: item[1])
-            cur_face_low = best_cy >= 0.55
-            cur_act = 0.0
-            for cx_i, act_i, _ in frame_candidates:
-                if abs(cx_i - active_cx) < deadzone * 2.0:
-                    cur_act = max(cur_act, act_i)
-            if is_first_of_scene:
-                target_cx = best_cx
-            elif (
-                (t_cur - last_switch_t) >= min_hold_sec
-                and abs(best_cx - active_cx) >= deadzone
-                and best_act > (cur_act * 1.15 + 0.5)
-            ):
-                target_cx = best_cx
-
-        if is_first_of_scene:
-            active_cx = round(target_cx, 4)
-            last_switch_t = t_cur
-        elif abs(target_cx - active_cx) >= deadzone:
-            active_cx = round(target_cx, 4)
-            last_switch_t = t_cur
-
-        decisions.append((t_cur, active_cx, cur_face_low))
+            decisions.append((t_cur, active_cx, cur_face_low))
 
     shots: list[ReframeShot] = []
     cur_start = 0.0
@@ -845,16 +984,17 @@ def analyze_frames_for_hybrid_split(
     - Type B (split_facecam): Small/medium LIVE corner face (face_h < 0.24 * H, >= 45%
                               consistency, motion >= min_facecam_motion, corner-consistent
                               with clip-wide dominant facecam) + Content-ROI auto-zoom
-    - Type C (screen_fit):    Faceless screen / B-roll / static poster faces + Content-ROI auto-zoom
+    - Type C (screen_fit):    Faceless screen / B-roll / static poster faces -> full-width 16:9
+                              frame (0, 0, src_w, src_h) over darkened center-70% ambient background
     """
     dur = round(max(0.1, float(clip_duration)), 3)
+    full_box = (0, 0, max(2, int(src_width) & ~1), max(2, int(src_height) & ~1))
     if not frames_rgb or src_width <= src_height:
         return [ReframeShot(0.0, dur, 0.5, "studio_full")]
 
     detector = face_detector if face_detector is not None else _build_default_face_detector()
     if detector is None:
-        cb = compute_content_roi(frames_rgb, src_width, src_height, cam_box=None)
-        return [ReframeShot(0.0, dur, 0.5, "screen_fit", content_box=cb)]
+        return [ReframeShot(0.0, dur, 0.5, "screen_fit", content_box=full_box)]
 
     # 1. Partition frames into scene segments
     raw_ranges: list[tuple[int, int]] = []
@@ -1043,21 +1183,13 @@ def analyze_frames_for_hybrid_split(
                 face_low=(med_cy >= 0.55),
             )
         else:
-            avoid_box = None
-            if info["corner_hits"]:
-                med_x, med_y, med_w, med_h = (
-                    float(v) for v in np.median(np.array(info["corner_hits"], dtype=np.float32), axis=0)
-                )
-                avoid_box = _build_cam_box(
-                    med_x, med_y, med_w, med_h, src_width, src_height, target_aspect=1.25
-                )
-            content_box = compute_content_roi(info["inner_frames"], src_width, src_height, cam_box=avoid_box)
+            # Type C (screen_fit): preserve the full 16:9 frame so titles, menus, and side previews never clip
             shot = ReframeShot(
                 start_sec=t0,
                 end_sec=t1,
                 crop_x=0.5,
                 layout_type="screen_fit",
-                content_box=content_box,
+                content_box=full_box,
             )
 
         # Merge adjacent shots with matching layout, framing, cam_box, and content_box
@@ -1082,7 +1214,7 @@ def analyze_frames_for_hybrid_split(
         else:
             shots.append(shot)
 
-    return shots if shots else [ReframeShot(0.0, dur, 0.5, "screen_fit")]
+    return shots if shots else [ReframeShot(0.0, dur, 0.5, "screen_fit", content_box=full_box)]
 
 
 def compute_hybrid_split_shots(
@@ -1096,16 +1228,17 @@ def compute_hybrid_split_shots(
 ) -> list[ReframeShot]:
     """Decode ONLY [start_sec, end_sec] at 3 FPS on CPU and build hybrid split shots."""
     dur = round(max(0.1, float(end_sec) - float(start_sec)), 3)
+    full_box = (0, 0, max(2, int(src_width) & ~1), max(2, int(src_height) & ~1))
     if src_width <= src_height or dur <= 0.1 or not video_path.is_file():
         return [ReframeShot(0.0, dur, 0.5, "studio_full")]
 
     if _build_default_face_detector() is None:
         logger.warning("split_facecam unavailable (no OpenCV detector); falling back to screen_fit.")
-        return [ReframeShot(0.0, dur, 0.5, "screen_fit")]
+        return [ReframeShot(0.0, dur, 0.5, "screen_fit", content_box=full_box)]
 
     frames = _decode_clip_frames(video_path, start_sec, end_sec, src_width, src_height, sample_fps)
     if not frames:
-        return [ReframeShot(0.0, dur, 0.5, "screen_fit")]
+        return [ReframeShot(0.0, dur, 0.5, "screen_fit", content_box=full_box)]
 
     return analyze_frames_for_hybrid_split(
         frames_rgb=frames,

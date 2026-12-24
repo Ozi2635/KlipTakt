@@ -14,6 +14,8 @@ user_settings.json
 output/
 cikti/
 gecici/
+logs/
+ROADMAP.txt
 __pycache__/
 *.py[cod]
 *$py.class
@@ -50,6 +52,8 @@ __pycache__/
 *.safetensors
 *.gguf
 models/
+!core/models/
+!core/models/face_detection_yunet_2023mar.onnx
 huggingface/
 
 # Bundled executables & native libraries
