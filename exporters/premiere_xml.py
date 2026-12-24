@@ -439,10 +439,16 @@ def export_premiere_xml(
     ET.SubElement(a_sc, "samplerate").text = "48000"
 
     # Track A1: Primary audio from main video container (0:a:0)
+    if plan_audio_info.get("mikrofon_kanal_no") == 1:
+        a1_name = "Mikrofon"
+    elif plan_audio_info.get("ikincil_konusma_kanal_no") == 1:
+        a1_name = "Discord"
+    else:
+        a1_name = "Game / Desktop"
     a1_track = ET.SubElement(
         audio_sec,
         "track",
-        {"MZ.TrackName": "Game / Desktop", "premiereChannelType": "stereo"},
+        {"MZ.TrackName": a1_name, "premiereChannelType": "stereo"},
     )
     ET.SubElement(a1_track, "enabled").text = "TRUE"
     ET.SubElement(a1_track, "locked").text = "FALSE"

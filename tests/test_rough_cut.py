@@ -176,3 +176,127 @@ def test_analyze_video_reuses_shared_transcript_cache(tmp_path: Path) -> None:
     assert len(data["transkript"]["kelimeler"]) == 2
     saved = json.loads(cache_path.read_text(encoding="utf-8"))
     assert saved["video_adi"] == "demo.mp4"
+
+
+def test_detect_audio_tracks_suggests_discord_without_false_mix(tmp_path: Path) -> None:
+    from core.audio_analyzer import detect_audio_tracks
+
+    video = tmp_path / "obs3.mp4"
+    video.write_bytes(b"v")
+    streams = [
+        {"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000},
+        {"akis_indeksi": 1, "kanal_no": 2, "ad": "Game", "channels": 2, "sample_rate": 48000, "bit_rate": 192000},
+        {"akis_indeksi": 2, "kanal_no": 3, "ad": "Discord", "channels": 2, "sample_rate": 48000, "bit_rate": 128000},
+    ]
+    # Distinct peak levels -> NOT an OBS sum/mix track!
+    vol_map = {0: (-26.0, -3.5), 1: (-18.0, -1.0), 2: (-29.0, -6.2)}
+    with mock.patch("core.audio_analyzer.volumedetect_stream", side_effect=lambda _p, i: vol_map[i]):
+        info = detect_audio_tracks(video, streams)
+    assert info["miks_kanal_no"] is None
+    assert info["onerilen_ikincil_kanal_no"] == 3
+    assert info["kanallar"][2]["rol"] == "discord"
+
+
+def test_build_transcript_cache_path_includes_sorted_secondary_track(tmp_path: Path) -> None:
+    from core.transcriber import build_transcript_cache_path
+
+    video = tmp_path / "chat.mp4"
+    video.write_bytes(b"fake")
+    cache_dir = tmp_path / "cache"
+    with mock.patch("core.transcriber.CACHE_DIR", cache_dir):
+        p_single = build_transcript_cache_path(video, audio_stream_index=0)
+        p_dual_13 = build_transcript_cache_path(video, audio_stream_index=0, secondary_audio_stream_index=2)
+        p_dual_31 = build_transcript_cache_path(video, audio_stream_index=2, secondary_audio_stream_index=0)
+        p_dual_12 = build_transcript_cache_path(video, audio_stream_index=0, secondary_audio_stream_index=1)
+    assert p_single != p_dual_13
+    assert p_dual_13 == p_dual_31
+    assert p_dual_13 != p_dual_12
+
+
+def test_rough_cut_dual_speech_union_keeps_discord_when_mic_silent(tmp_path: Path) -> None:
+    video = tmp_path / "t1mic_t2game_t3discord.mp4"
+    video.write_bytes(b"fake")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    sr = 16000
+    dur_sec = 25.0
+    n_samples = int(sr * dur_sec)
+
+    mic_silent = np.zeros(n_samples, dtype=np.float32)
+    game_silent = np.zeros(n_samples, dtype=np.float32)
+    discord_voice = np.zeros(n_samples, dtype=np.float32)
+    # Strong friend voice on T3 (Discord) between 10.0s and 15.0s while T1 (Mic) is completely silent
+    t_axis = np.arange(int(5.0 * sr), dtype=np.float32) / float(sr)
+    discord_voice[int(10.0 * sr) : int(15.0 * sr)] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t_axis)
+
+    fake_probe = {
+        "video": {"sure_sn": dur_sec, "fps": 60.0},
+        "ses_akislari": [
+            {"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000},
+            {"akis_indeksi": 1, "kanal_no": 2, "ad": "Game", "channels": 2, "sample_rate": 48000, "bit_rate": 192000},
+            {"akis_indeksi": 2, "kanal_no": 3, "ad": "Discord", "channels": 2, "sample_rate": 48000, "bit_rate": 128000},
+        ],
+    }
+    fake_tracks = {
+        "mikrofon_indeks": 0,
+        "mikrofon_kanal_no": 1,
+        "oyun_indeks": 1,
+        "oyun_kanal_no": 2,
+        "ikincil_konusma_indeks": 2,
+        "ikincil_konusma_kanal_no": 3,
+        "onerilen_ikincil_kanal_no": 3,
+        "miks_indeks": None,
+        "miks_kanal_no": None,
+        "kanallar": fake_probe["ses_akislari"],
+    }
+    popen_cmds: list[list[str]] = []
+
+    def _fake_popen(cmd, **kwargs):
+        popen_cmds.append(list(cmd))
+        # Write placeholder WAVs for all .wav targets referenced in command
+        for arg in cmd:
+            if str(arg).endswith(".wav") and ("kliptakt_rc_" in str(arg)):
+                p = Path(arg)
+                if not p.exists():
+                    p.write_bytes(b"RIFF")
+        proc = mock.Mock()
+        proc.poll.return_value = 0
+        proc.returncode = 0
+        return proc
+
+    def _fake_load_wav(path: Path):
+        name = path.name
+        if "sec_speech" in name:
+            return discord_voice, sr
+        if "game" in name:
+            return game_silent, sr
+        return mic_silent, sr
+
+    empty_tr = TranscriptResult("x.mp4", dur_sec, "tr", 0.99, "large-v3", "cpu", [], checked_with_retry=True)
+    with (
+        mock.patch("core.rough_cut.CACHE_DIR", cache_dir),
+        mock.patch("core.rough_cut.ensure_ffmpeg_in_path", return_value=("ffmpeg", "ffprobe")),
+        mock.patch("core.rough_cut.probe_media", return_value=fake_probe),
+        mock.patch("core.rough_cut.detect_audio_tracks", return_value=fake_tracks),
+        mock.patch("core.rough_cut.build_transcript_cache_path", return_value=cache_dir / "tr_t1_t3.json"),
+        mock.patch("core.rough_cut.subprocess.Popen", side_effect=_fake_popen),
+        mock.patch("core.rough_cut.load_wav_as_numpy", side_effect=_fake_load_wav),
+        mock.patch("core.rough_cut.WhisperTranscriber") as mock_whisper,
+    ):
+        mock_whisper.return_value.transcribe_numpy.return_value = empty_tr
+        _, analysis = analyze_video_for_rough_cut(
+            video,
+            mic_track=1,
+            game_track=2,
+            secondary_speech_track=3,
+            use_cache=False,
+        )
+
+    assert any("amix=inputs=2" in " ".join(c) and "normalize=0" in " ".join(c) for c in popen_cmds)
+    union_active = analysis["sessizlikler"]["aktif_konusma_araliklari"]
+    assert any(a["baslangic"] <= 10.5 and a["bitis"] >= 14.5 for a in union_active)
+
+    plan = build_rough_cut_plan(analysis, tmp_path / "plan3.json", profile_key="tight")
+    assert plan["ses_kanallari"]["ikincil_konusma_kanal_no"] == 3
+    assert any(c["start_sec"] <= 10.5 and c["end_sec"] >= 14.5 for c in plan["klipler"])
+    assert any("Speech activity" in c["sebep"] for c in plan["klipler"])

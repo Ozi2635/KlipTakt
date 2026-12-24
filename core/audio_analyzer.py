@@ -237,15 +237,31 @@ def _quick_multiwindow_volumedetect(
     return final_mean, final_max
 
 
+_SECONDARY_SPEECH_HINTS = (
+    "discord",
+    "friend",
+    "arkadas",
+    "arkadaş",
+    "voice",
+    "comms",
+    "teamspeak",
+    "party",
+    "squad",
+    "chat",
+)
+_MIX_HINTS = ("mix", "miks", "master", "all")
+
+
 def detect_audio_tracks(
     video_path: Path,
     audio_streams: list[dict[str, Any]],
     mic_override: int | None = None,
     game_override: int | None = None,
+    secondary_speech_override: int | None = None,
     quick_scan: bool = False,
     duration_sec: float = 0.0,
 ) -> dict[str, Any]:
-    """Scan all audio tracks in parallel and classify them into mic / game / mix / empty."""
+    """Scan all audio tracks in parallel and classify them into mic / game / discord / mix / empty."""
     streams_copy = [dict(s) for s in audio_streams]
     if not streams_copy:
         return {
@@ -253,6 +269,9 @@ def detect_audio_tracks(
             "mikrofon_kanal_no": 1,
             "oyun_indeks": 0,
             "oyun_kanal_no": 1,
+            "ikincil_konusma_indeks": None,
+            "ikincil_konusma_kanal_no": None,
+            "onerilen_ikincil_kanal_no": None,
             "miks_indeks": None,
             "miks_kanal_no": None,
             "kanallar": [],
@@ -286,21 +305,77 @@ def detect_audio_tracks(
     max_idx = len(streams_copy) - 1
     mic_idx = max(0, min(max_idx, (mic_override - 1))) if mic_override is not None else 0
     game_idx = max(0, min(max_idx, (game_override - 1))) if game_override is not None else 0
+    sec_idx: int | None = None
+    if secondary_speech_override is not None:
+        cand_sec = max(0, min(max_idx, secondary_speech_override - 1))
+        if cand_sec != mic_idx and cand_sec != game_idx:
+            sec_idx = cand_sec
+
+    explicit_indices = {
+        idx
+        for idx in (
+            (mic_override - 1) if mic_override is not None else None,
+            (game_override - 1) if game_override is not None else None,
+            sec_idx,
+        )
+        if idx is not None
+    }
     mix_idx: int | None = None
 
     if active_tracks and (mic_override is None or game_override is None):
         if len(active_tracks) >= 3:
-            mix_candidate = max(
-                active_tracks,
-                key=lambda s: (
-                    s["mean_volume_db"] if s["mean_volume_db"] is not None else -999.0,
-                    s["bit_rate"],
+            # Only classify a track as OBS Mix if explicitly named like a mix OR genuinely sums
+            # another track's peak (matching max_volume_db within 0.2 dB with higher mean_volume_db).
+            unassigned = [s for s in active_tracks if int(s["akis_indeksi"]) not in explicit_indices]
+            named_mix = next(
+                (
+                    s
+                    for s in unassigned
+                    if any(h in str(s.get("ad", "")).lower() for h in _MIX_HINTS)
                 ),
+                None,
             )
-            mix_idx = int(mix_candidate["akis_indeksi"])
-            remaining = [s for s in active_tracks if int(s["akis_indeksi"]) != mix_idx]
-            if len(remaining) >= 2:
-                sorted_rem = sorted(remaining, key=lambda s: s["dinamik_aralik_db"], reverse=True)
+            if named_mix is not None:
+                mix_idx = int(named_mix["akis_indeksi"])
+            elif unassigned:
+                highest = max(
+                    unassigned,
+                    key=lambda s: (
+                        s["mean_volume_db"] if s["mean_volume_db"] is not None else -999.0,
+                        s["bit_rate"],
+                    ),
+                )
+                h_max = highest.get("max_volume_db")
+                h_mean = highest.get("mean_volume_db")
+                if h_max is not None and h_mean is not None:
+                    matching_other = any(
+                        s is not highest
+                        and s.get("max_volume_db") is not None
+                        and abs(float(s["max_volume_db"]) - float(h_max)) <= 0.2
+                        and (s.get("mean_volume_db") is None or float(h_mean) > float(s["mean_volume_db"]))
+                        for s in active_tracks
+                    )
+                    if matching_other:
+                        mix_idx = int(highest["akis_indeksi"])
+
+            remaining = [
+                s
+                for s in active_tracks
+                if int(s["akis_indeksi"]) != mix_idx and int(s["akis_indeksi"]) != sec_idx
+            ]
+            # When 3+ independent tracks are unassigned, keep explicitly Discord/friend-named
+            # tracks out of primary mic/game auto-selection so they are cleanly suggested as 3rd track.
+            auto_pool = remaining
+            if len(remaining) >= 3 and (mic_override is None or game_override is None):
+                non_sec = [
+                    s
+                    for s in remaining
+                    if not any(h in str(s.get("ad", "")).lower() for h in _SECONDARY_SPEECH_HINTS)
+                ]
+                if len(non_sec) >= 2:
+                    auto_pool = non_sec
+            if len(auto_pool) >= 2:
+                sorted_rem = sorted(auto_pool, key=lambda s: s["dinamik_aralik_db"], reverse=True)
                 if mic_override is None:
                     mic_idx = int(sorted_rem[0]["akis_indeksi"])
                 if game_override is None:
@@ -322,6 +397,31 @@ def detect_audio_tracks(
             if game_override is None:
                 game_idx = int(active_tracks[0]["akis_indeksi"])
 
+    # Compute optional 3rd-track suggestion ONLY for videos with 3+ audio streams
+    suggested_sec_no: int | None = None
+    if len(streams_copy) >= 3:
+        used = {mic_idx, game_idx}
+        if mix_idx is not None:
+            used.add(mix_idx)
+        leftover = [s for s in active_tracks if int(s["akis_indeksi"]) not in used]
+        if leftover:
+            hinted = next(
+                (
+                    s
+                    for s in leftover
+                    if any(h in str(s.get("ad", "")).lower() for h in _SECONDARY_SPEECH_HINTS)
+                    or str(s.get("ad", "")).strip().lower() == "track3"
+                ),
+                None,
+            )
+            chosen = hinted if hinted is not None else leftover[0]
+            suggested_sec_no = int(chosen["kanal_no"])
+
+    if sec_idx is not None and (sec_idx == mic_idx or sec_idx == game_idx):
+        sec_idx = None
+    if mix_idx is not None and mix_idx in {mic_idx, game_idx, sec_idx}:
+        mix_idx = None
+
     for stream_info in streams_copy:
         if stream_info["bos_mu"]:
             continue
@@ -332,14 +432,21 @@ def detect_audio_tracks(
             stream_info["rol"] = "mikrofon"
         elif idx == game_idx:
             stream_info["rol"] = "oyun"
+        elif sec_idx is not None and idx == sec_idx:
+            stream_info["rol"] = "discord"
         elif idx == mix_idx:
             stream_info["rol"] = "miks"
+        elif suggested_sec_no is not None and idx == (suggested_sec_no - 1) and stream_info["rol"] == "aktif":
+            stream_info["rol"] = "discord"
 
     return {
         "mikrofon_indeks": mic_idx,
         "mikrofon_kanal_no": mic_idx + 1,
         "oyun_indeks": game_idx,
         "oyun_kanal_no": game_idx + 1,
+        "ikincil_konusma_indeks": sec_idx,
+        "ikincil_konusma_kanal_no": (sec_idx + 1) if sec_idx is not None else None,
+        "onerilen_ikincil_kanal_no": suggested_sec_no,
         "miks_indeks": mix_idx,
         "miks_kanal_no": (mix_idx + 1) if mix_idx is not None else None,
         "kanallar": streams_copy,
@@ -406,6 +513,86 @@ def analyze_mic_silences(
         "toplam_sessizlik_sayisi": len(intervals),
         "toplam_sessizlik_suresi_sn": round(total_sec, 3),
         "araliklar": intervals,
+    }
+
+
+def silences_to_speech_intervals(
+    silences_info: dict[str, Any],
+    duration_sec: float,
+    min_speech_sec: float = 0.15,
+) -> list[tuple[float, float]]:
+    """Convert silence intervals into sorted active speech intervals (complement over [0, duration_sec])."""
+    dur = max(0.0, float(duration_sec))
+    if dur <= 0.0:
+        return []
+    raw_sil = sorted(
+        (
+            max(0.0, float(item["baslangic"])),
+            min(dur, float(item["bitis"])),
+        )
+        for item in (silences_info.get("araliklar") or [])
+        if float(item["bitis"]) > float(item["baslangic"])
+    )
+    active: list[tuple[float, float]] = []
+    cursor = 0.0
+    for s_b, s_e in raw_sil:
+        if s_b > cursor and (s_b - cursor) >= min_speech_sec:
+            active.append((round(cursor, 3), round(s_b, 3)))
+        cursor = max(cursor, s_e)
+    if dur > cursor and (dur - cursor) >= min_speech_sec:
+        active.append((round(cursor, 3), round(dur, 3)))
+    return active
+
+
+def merge_speech_activity_union(
+    silences_primary: dict[str, Any],
+    silences_secondary: dict[str, Any],
+    duration_sec: float,
+    min_silence_sec: float = 0.30,
+) -> dict[str, Any]:
+    """Compute OR/union of two independently thresholded speech channels (e.g. Mic + Discord)."""
+    dur = max(0.0, float(duration_sec))
+    combined = silences_to_speech_intervals(silences_primary, dur) + silences_to_speech_intervals(
+        silences_secondary, dur
+    )
+    combined.sort(key=lambda pair: pair[0])
+
+    merged_active: list[tuple[float, float]] = []
+    for b, e in combined:
+        if not merged_active or b > merged_active[-1][1]:
+            merged_active.append((b, e))
+        else:
+            merged_active[-1] = (merged_active[-1][0], max(merged_active[-1][1], e))
+
+    union_silences: list[dict[str, float]] = []
+    total_sil_sec = 0.0
+    cursor = 0.0
+    for a_b, a_e in merged_active:
+        if (a_b - cursor) >= min_silence_sec:
+            s_sec = round(cursor, 3)
+            e_sec = round(a_b, 3)
+            d_sec = round(e_sec - s_sec, 3)
+            total_sil_sec += d_sec
+            union_silences.append({"baslangic": s_sec, "bitis": e_sec, "sure": d_sec})
+        cursor = max(cursor, a_e)
+    if (dur - cursor) >= min_silence_sec:
+        s_sec = round(cursor, 3)
+        e_sec = round(dur, 3)
+        d_sec = round(e_sec - s_sec, 3)
+        total_sil_sec += d_sec
+        union_silences.append({"baslangic": s_sec, "bitis": e_sec, "sure": d_sec})
+
+    return {
+        "min_sessizlik_sn": min_silence_sec,
+        "kullanilan_esik_dbfs": silences_primary.get("kullanilan_esik_dbfs", -45.0),
+        "ikincil_esik_dbfs": silences_secondary.get("kullanilan_esik_dbfs", -45.0),
+        "toplam_sessizlik_sayisi": len(union_silences),
+        "toplam_sessizlik_suresi_sn": round(total_sil_sec, 3),
+        "araliklar": union_silences,
+        "aktif_konusma_araliklari": [
+            {"baslangic": b, "bitis": e, "sure": round(e - b, 3)}
+            for b, e in merged_active
+        ],
     }
 
 

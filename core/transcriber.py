@@ -328,13 +328,25 @@ def build_transcript_cache_path(
     language: str = "auto",
     model_name: str = "large-v3",
     initial_prompt: str = "",
+    secondary_audio_stream_index: int | None = None,
 ) -> Path:
-    """Compute a deterministic cache file path invalidated if file mtime/size/params change."""
+    """Compute a deterministic cache file path invalidated if file mtime/size/params change.
+    When a secondary speech track (e.g. Discord) is provided, encodes both tracks sorted (e.g. t1_t3)
+    so single-mic and mic+discord caches never overwrite each other.
+    """
     resolved = video_path.resolve()
     stat = resolved.stat()
+    if (
+        secondary_audio_stream_index is not None
+        and int(secondary_audio_stream_index) != int(audio_stream_index)
+    ):
+        t_a, t_b = sorted((int(audio_stream_index) + 1, int(secondary_audio_stream_index) + 1))
+        track_token = f"t{t_a}_t{t_b}"
+    else:
+        track_token = str(audio_stream_index)
     key_raw = (
         f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}|"
-        f"track={audio_stream_index}|lang={language}|model={model_name}|prompt={initial_prompt.strip()}"
+        f"track={track_token}|lang={language}|model={model_name}|prompt={initial_prompt.strip()}"
     )
     digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:14]
     CACHE_DIR.mkdir(parents=True, exist_ok=True)

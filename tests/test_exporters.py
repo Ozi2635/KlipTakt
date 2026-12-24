@@ -254,3 +254,111 @@ def test_export_auxiliary_wavs_respects_cancellation(tmp_path: Path) -> None:
             )
     finally:
         set_active_controller(None)
+
+
+def test_three_track_nle_exports_t1mic_t2game_t3discord(tmp_path: Path) -> None:
+    from exporters import detect_auxiliary_audio_tracks
+
+    video = tmp_path / "three_track.mp4"
+    video.write_bytes(b"v")
+    media_3 = {
+        "width": 1920,
+        "height": 1080,
+        "fps_num": 60,
+        "fps_den": 1,
+        "fps_float": 60.0,
+        "total_frames": 3600,
+        "duration_sec": 60.0,
+        "audio_sources": 3,
+        "audio_channels": 2,
+        "audio_rate": 48000,
+        "ses_kanallari": [
+            {"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000},
+            {"akis_indeksi": 1, "kanal_no": 2, "ad": "Game", "channels": 2, "sample_rate": 48000, "bit_rate": 192000},
+            {"akis_indeksi": 2, "kanal_no": 3, "ad": "Discord", "channels": 2, "sample_rate": 48000, "bit_rate": 128000},
+        ],
+    }
+    plan_audio = {
+        "mikrofon_kanal_no": 1,
+        "oyun_kanal_no": 2,
+        "ikincil_konusma_kanal_no": 3,
+        "miks_kanal_no": None,
+    }
+    with mock.patch("exporters.volumedetect_stream", side_effect=[(-18.0, -1.0), (-29.0, -6.0)]):
+        aux = detect_auxiliary_audio_tracks(video, media_3["ses_kanallari"], plan_audio)
+    assert [a["kanal_no"] for a in aux] == [2, 3]
+    assert [a["etiket_adi"] for a in aux] == ["Oyun", "Discord"]
+
+    wav2 = tmp_path / "t2.wav"
+    wav3 = tmp_path / "t3.wav"
+    wav2.write_bytes(b"0" * 2048)
+    wav3.write_bytes(b"0" * 2048)
+    exported_aux = [
+        {
+            "asset_id": "r3",
+            "file_id": "file-aux-1",
+            "lane": -1,
+            "wav_path": wav2,
+            "fcpxml_uri": path_to_fcpxml_uri(wav2),
+            "premiere_uri": path_to_premiere_uri(wav2),
+            "channels": 2,
+            "sample_rate": 48000,
+            "kanal_no": 2,
+            "etiket_adi": "Oyun",
+            "audio_role": "effects",
+        },
+        {
+            "asset_id": "r4",
+            "file_id": "file-aux-2",
+            "lane": -2,
+            "wav_path": wav3,
+            "fcpxml_uri": path_to_fcpxml_uri(wav3),
+            "premiere_uri": path_to_premiere_uri(wav3),
+            "channels": 2,
+            "sample_rate": 48000,
+            "kanal_no": 3,
+            "etiket_adi": "Discord",
+            "audio_role": "dialogue",
+        },
+    ]
+    plan = {
+        "video_yolu": str(video),
+        "ses_kanallari": plan_audio,
+        "klipler": [{"start_sec": 10.0, "end_sec": 18.0, "etiket": "Anlatim", "sebep": "Discord chat"}],
+    }
+
+    out_fcpxml = tmp_path / "three.fcpxml"
+    with (
+        mock.patch("exporters.davinci_fcpxml.probe_timeline_media", return_value=media_3),
+        mock.patch("exporters.davinci_fcpxml.detect_auxiliary_audio_tracks", return_value=aux),
+        mock.patch("exporters.davinci_fcpxml.export_auxiliary_wavs", return_value=exported_aux),
+    ):
+        _, meta_dv = export_davinci_fcpxml(plan, out_fcpxml)
+    assert meta_dv["connected_audio_clips"] == 2
+    dv_root = ET.fromstring(out_fcpxml.read_text(encoding="utf-8").split("<!DOCTYPE fcpxml>\n", 1)[1])
+    spine_clip = dv_root.find(".//spine/asset-clip")
+    assert spine_clip is not None
+    child_tags = [el.tag for el in list(spine_clip)]
+    assert child_tags.index("marker") == 2
+    lanes = [el.attrib["lane"] for el in spine_clip.findall("asset-clip")]
+    assert lanes == ["-1", "-2"]
+    for ac in spine_clip.findall("asset-clip"):
+        assert ac.attrib["offset"] == spine_clip.attrib["start"]
+        assert ac.attrib["start"] == spine_clip.attrib["start"]
+        assert ac.attrib["duration"] == spine_clip.attrib["duration"]
+
+    out_xml = tmp_path / "three.xml"
+    with (
+        mock.patch("exporters.premiere_xml.probe_timeline_media", return_value=media_3),
+        mock.patch("exporters.premiere_xml.detect_auxiliary_audio_tracks", return_value=aux),
+        mock.patch("exporters.premiere_xml.export_auxiliary_wavs", return_value=exported_aux),
+    ):
+        _, meta_pr = export_premiere_xml(plan, out_xml)
+    assert meta_pr["audio_tracks"] == 3
+    pr_root = ET.fromstring(out_xml.read_text(encoding="utf-8").split("<!DOCTYPE xmeml>\n", 1)[1])
+    audio_tracks = pr_root.findall("sequence/media/audio/track")
+    assert [t.attrib["MZ.TrackName"] for t in audio_tracks] == ["Mikrofon", "Oyun", "Discord"]
+    v1_clip = pr_root.find("sequence/media/video/track[1]/clipitem[1]")
+    assert v1_clip is not None
+    link_refs = [el.findtext("linkclipref") for el in v1_clip.findall("link")]
+    assert link_refs == ["clipitem-v1-1", "clipitem-a1-1", "clipitem-a2-1", "clipitem-a3-1"]

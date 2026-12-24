@@ -129,31 +129,36 @@ def detect_auxiliary_audio_tracks(
 
     plan_mix_no = plan_audio_info.get("miks_kanal_no")
     plan_mic_no = plan_audio_info.get("mikrofon_kanal_no")
+    plan_game_no = plan_audio_info.get("oyun_kanal_no")
+    plan_sec_no = plan_audio_info.get("ikincil_konusma_kanal_no")
+    assigned_nos = {int(n) for n in (plan_mic_no, plan_game_no, plan_sec_no) if n is not None}
 
     auto_mix_no: int | None = None
-    if plan_mix_no is None and len(active_aux) >= 2:
+    if plan_mix_no is None and plan_sec_no is None and len(active_aux) >= 2:
         t1_mean, t1_max = volumedetect_stream(video_path, 0)
         other_maxes = [t1_max] if t1_max is not None else []
         other_maxes.extend(k["max_volume_db"] for k in active_aux if k["max_volume_db"] is not None)
-        highest = max(
-            active_aux,
-            key=lambda k: k["mean_volume_db"] if k["mean_volume_db"] is not None else -999.0,
-        )
-        if highest["max_volume_db"] is not None:
-            matching_peaks = sum(
-                1 for mv in other_maxes if abs(mv - highest["max_volume_db"]) <= 0.2
+        unassigned_aux = [k for k in active_aux if int(k["kanal_no"]) not in assigned_nos]
+        if unassigned_aux:
+            highest = max(
+                unassigned_aux,
+                key=lambda k: k["mean_volume_db"] if k["mean_volume_db"] is not None else -999.0,
             )
-            if matching_peaks >= 2 and (
-                t1_mean is None or (highest["mean_volume_db"] or -999.0) > t1_mean
-            ):
-                auto_mix_no = int(highest["kanal_no"])
+            if highest["max_volume_db"] is not None:
+                matching_peaks = sum(
+                    1 for mv in other_maxes if abs(mv - highest["max_volume_db"]) <= 0.2
+                )
+                if matching_peaks >= 2 and (
+                    t1_mean is None or (highest["mean_volume_db"] or -999.0) > t1_mean
+                ):
+                    auto_mix_no = int(highest["kanal_no"])
 
     mix_no = plan_mix_no if plan_mix_no is not None else auto_mix_no
 
     selected: list[dict[str, Any]] = []
     for track in active_aux:
         kno = int(track["kanal_no"])
-        if not include_mix and mix_no is not None and kno == int(mix_no):
+        if not include_mix and mix_no is not None and kno == int(mix_no) and kno not in assigned_nos:
             continue
 
         if (plan_mic_no is not None and kno == int(plan_mic_no)) or (
@@ -162,6 +167,14 @@ def detect_auxiliary_audio_tracks(
             role_file = "mikrofon"
             label_name = "Mikrofon"
             audio_role = "dialogue"
+        elif plan_sec_no is not None and kno == int(plan_sec_no):
+            role_file = "discord"
+            label_name = "Discord"
+            audio_role = "dialogue"
+        elif plan_game_no is not None and kno == int(plan_game_no):
+            role_file = "oyun"
+            label_name = "Oyun"
+            audio_role = "effects"
         elif mix_no is not None and kno == int(mix_no):
             role_file = "miks"
             label_name = "Miks"

@@ -120,6 +120,7 @@ class ProcessingWorker(QThread):
         txt_labels: dict[str, str],
         mic_track: int | None = None,
         game_track: int | None = None,
+        secondary_speech_track: int | None = None,
     ) -> None:
         super().__init__()
         self.mode = mode
@@ -128,6 +129,7 @@ class ProcessingWorker(QThread):
         self.txt_labels = txt_labels
         self.mic_track = mic_track
         self.game_track = game_track
+        self.secondary_speech_track = secondary_speech_track
         self.controller = ProcessController()
 
     def request_cancel(self) -> None:
@@ -154,6 +156,7 @@ class ProcessingWorker(QThread):
                     initial_prompt=self.settings.initial_prompt,
                     mic_track=self.mic_track,
                     game_track=self.game_track,
+                    secondary_speech_track=self.secondary_speech_track,
                 )
                 result = run_rough_cut_pipeline(
                     video_path=self.video_path,
@@ -202,7 +205,7 @@ class ProcessingWorker(QThread):
 
 
 class TrackPickerDialog(QDialog):
-    """Lightweight pop-up when the user clicks 'Game: T1 · Mic: T2' to override audio tracks."""
+    """Lightweight pop-up when the user clicks the audio track pill to override track roles."""
 
     def __init__(
         self,
@@ -210,15 +213,18 @@ class TrackPickerDialog(QDialog):
         current_game_no: int,
         current_mic_no: int,
         i18n: I18n,
+        current_secondary_no: int | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.i18n = i18n
+        self.tracks = tracks
         self.selected_game = current_game_no
         self.selected_mic = current_mic_no
+        self.selected_secondary = current_secondary_no
 
         self.setWindowTitle(self.i18n.t("track_picker_title"))
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(420)
         self.setModal(True)
 
         lay = QVBoxLayout(self)
@@ -231,10 +237,13 @@ class TrackPickerDialog(QDialog):
 
         self.combo_game = QComboBox()
         self.combo_mic = QComboBox()
+        self.combo_secondary = QComboBox()
+        self.combo_secondary.addItem(self.i18n.t("track_none_option"), None)
 
         role_map = {
             "mikrofon": self.i18n.t("role_mic"),
             "oyun": self.i18n.t("role_game"),
+            "discord": self.i18n.t("role_discord"),
             "mikrofon_ve_oyun": f"{self.i18n.t('role_game')}+{self.i18n.t('role_mic')}",
             "miks": self.i18n.t("role_mix"),
             "bos": self.i18n.t("role_empty"),
@@ -246,6 +255,7 @@ class TrackPickerDialog(QDialog):
             item_txt = self.i18n.t("track_item_fmt", no=no, name=t["ad"], role=role_txt)
             self.combo_game.addItem(item_txt, no)
             self.combo_mic.addItem(item_txt, no)
+            self.combo_secondary.addItem(item_txt, no)
 
         idx_g = self.combo_game.findData(current_game_no)
         if idx_g >= 0:
@@ -253,9 +263,16 @@ class TrackPickerDialog(QDialog):
         idx_m = self.combo_mic.findData(current_mic_no)
         if idx_m >= 0:
             self.combo_mic.setCurrentIndex(idx_m)
+        if current_secondary_no is not None:
+            idx_s = self.combo_secondary.findData(current_secondary_no)
+            if idx_s >= 0:
+                self.combo_secondary.setCurrentIndex(idx_s)
+        else:
+            self.combo_secondary.setCurrentIndex(0)
 
         form.addRow(self.i18n.t("track_game_label"), self.combo_game)
         form.addRow(self.i18n.t("track_mic_label"), self.combo_mic)
+        form.addRow(self.i18n.t("track_secondary_label"), self.combo_secondary)
         lay.addLayout(form)
 
         btns = QHBoxLayout()
@@ -272,8 +289,24 @@ class TrackPickerDialog(QDialog):
         lay.addLayout(btns)
 
     def _on_accept(self) -> None:
-        self.selected_game = int(self.combo_game.currentData() or 1)
-        self.selected_mic = int(self.combo_mic.currentData() or 1)
+        g = int(self.combo_game.currentData() or 1)
+        m = int(self.combo_mic.currentData() or 1)
+        s_raw = self.combo_secondary.currentData()
+        s = int(s_raw) if s_raw is not None else None
+
+        active_count = sum(1 for t in self.tracks if not t.get("bos_mu"))
+        has_conflict = (s is not None and len({g, m, s}) < 3) or (active_count >= 2 and g == m)
+        if has_conflict:
+            QMessageBox.warning(
+                self,
+                self.i18n.t("track_picker_title"),
+                self.i18n.t("track_conflict_error"),
+            )
+            return
+
+        self.selected_game = g
+        self.selected_mic = m
+        self.selected_secondary = s
         self.accept()
 
 
@@ -348,6 +381,7 @@ class KlipTaktWindow(QMainWindow):
         self.current_tracks: list[dict[str, Any]] = []
         self.mic_track_no: int | None = None
         self.game_track_no: int | None = None
+        self.secondary_speech_track_no: int | None = None
         self.last_output_dir: Path = self.settings.resolved_output_dir()
 
         self._inspect_worker: MediaInspectWorker | None = None
@@ -752,6 +786,7 @@ class KlipTaktWindow(QMainWindow):
         self.current_tracks = []
         self.mic_track_no = None
         self.game_track_no = None
+        self.secondary_speech_track_no = None
 
         size_mb = path.stat().st_size / (1024 * 1024)
         self.lbl_file_name.setText(path.name)
@@ -792,6 +827,7 @@ class KlipTaktWindow(QMainWindow):
         self.current_tracks = tracks_info.get("kanallar", [])
         self.mic_track_no = int(tracks_info.get("mikrofon_kanal_no", 1))
         self.game_track_no = int(tracks_info.get("oyun_kanal_no", 1))
+        self.secondary_speech_track_no = tracks_info.get("onerilen_ikincil_kanal_no")
 
         v_info = probe.get("video", {})
         dur_str = format_hh_mm_ss(float(v_info.get("sure_sn", 0.0)))
@@ -824,6 +860,15 @@ class KlipTaktWindow(QMainWindow):
             return
         if len(self.current_tracks) == 1:
             self.btn_track_summary.setText(self.i18n.t("track_summary_single"))
+        elif self.secondary_speech_track_no is not None:
+            self.btn_track_summary.setText(
+                self.i18n.t(
+                    "track_summary_three",
+                    game=self.game_track_no or 1,
+                    mic=self.mic_track_no or 1,
+                    secondary=self.secondary_speech_track_no,
+                )
+            )
         else:
             self.btn_track_summary.setText(
                 self.i18n.t(
@@ -840,12 +885,14 @@ class KlipTaktWindow(QMainWindow):
             tracks=self.current_tracks,
             current_game_no=self.game_track_no or 1,
             current_mic_no=self.mic_track_no or 1,
+            current_secondary_no=self.secondary_speech_track_no,
             i18n=self.i18n,
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.game_track_no = dlg.selected_game
             self.mic_track_no = dlg.selected_mic
+            self.secondary_speech_track_no = dlg.selected_secondary
             self._refresh_track_pill_text()
             if self.bottom_stack.currentIndex() == 2:
                 self.bottom_stack.setCurrentIndex(0)
@@ -998,6 +1045,9 @@ class KlipTaktWindow(QMainWindow):
         self.current_video = None
         self.current_probe = {}
         self.current_tracks = []
+        self.mic_track_no = None
+        self.game_track_no = None
+        self.secondary_speech_track_no = None
         self.drop_zone.set_has_file(False)
         self.center_stack.setCurrentIndex(0)
         self.bottom_stack.setCurrentIndex(0)
@@ -1045,6 +1095,7 @@ class KlipTaktWindow(QMainWindow):
             txt_labels=self.i18n.txt_labels(),
             mic_track=self.mic_track_no,
             game_track=self.game_track_no,
+            secondary_speech_track=self.secondary_speech_track_no,
         )
         self._proc_worker.progress.connect(self._on_worker_progress)
         self._proc_worker.completed.connect(self._on_worker_completed)

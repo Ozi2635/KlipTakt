@@ -80,6 +80,7 @@ class RoughCutConfig:
     initial_prompt: str = ""
     mic_track: int | None = None
     game_track: int | None = None
+    secondary_speech_track: int | None = None
     model_name: str = "large-v3"
     use_cache: bool = True
 
@@ -102,6 +103,7 @@ class ShortsConfig:
     txt_labels: dict[str, str] = field(default_factory=dict)
     mic_track: int | None = None
     game_track: int | None = None
+    secondary_speech_track: int | None = None
     model_name: str = "large-v3"
 
 
@@ -149,6 +151,7 @@ def run_rough_cut_pipeline(
             video_path=video_path,
             mic_track=config.mic_track,
             game_track=config.game_track,
+            secondary_speech_track=config.secondary_speech_track,
             language=config.speech_lang,
             model_name=config.model_name,
             device=config.hardware,

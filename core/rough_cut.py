@@ -28,6 +28,7 @@ from core.audio_analyzer import (
     analyze_action_peaks,
     analyze_mic_silences,
     detect_audio_tracks,
+    merge_speech_activity_union,
     probe_media,
 )
 from core.transcriber import (
@@ -192,12 +193,14 @@ def build_analysis_cache_path(
     language: str,
     model_name: str,
     initial_prompt: str = "",
+    secondary_speech_track: int | None = None,
 ) -> Path:
     resolved = video_path.resolve()
     stat = resolved.stat()
+    sec_part = f"|sec={secondary_speech_track}" if secondary_speech_track is not None else ""
     raw_key = (
         f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}|"
-        f"mic={mic_track}|game={game_track}|lang={language}|model={model_name}|"
+        f"mic={mic_track}|game={game_track}{sec_part}|lang={language}|model={model_name}|"
         f"prompt={initial_prompt.strip()}"
     )
     digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:14]
@@ -215,6 +218,7 @@ def analyze_video_for_rough_cut(
     initial_prompt: str = "",
     use_cache: bool = True,
     progress_callback: Callable[[float, str], None] | None = None,
+    secondary_speech_track: int | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Run or load cached multi-track audio & Whisper word-timestamp analysis for rough cut."""
     ctrl = get_active_controller()
@@ -227,11 +231,14 @@ def analyze_video_for_rough_cut(
         probe["ses_akislari"],
         mic_override=mic_track,
         game_override=game_track,
+        secondary_speech_override=secondary_speech_track,
     )
     mic_no = int(track_info["mikrofon_kanal_no"])
     game_no = int(track_info["oyun_kanal_no"])
     mic_idx = int(track_info["mikrofon_indeks"])
     game_idx = int(track_info["oyun_indeks"])
+    sec_idx = track_info.get("ikincil_konusma_indeks")
+    sec_no = track_info.get("ikincil_konusma_kanal_no")
 
     cache_path = build_analysis_cache_path(
         resolved_video,
@@ -240,6 +247,7 @@ def analyze_video_for_rough_cut(
         language=language,
         model_name=model_name,
         initial_prompt=initial_prompt,
+        secondary_speech_track=sec_no,
     )
 
     if use_cache and cache_path.is_file():
@@ -262,56 +270,58 @@ def analyze_video_for_rough_cut(
     try:
         mic_wav = work_dir / "mic_16k.wav"
         game_wav = work_dir / "game_16k.wav"
+        sec_wav = work_dir / "sec_speech_16k.wav"
+        speech_mix_wav = work_dir / "speech_mix_16k.wav"
         err_log = work_dir / "ffmpeg_err.log"
 
-        if mic_idx == game_idx:
-            cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(resolved_video),
-                "-map",
-                f"0:a:{mic_idx}",
-                "-vn",
-                "-acodec",
-                "pcm_s16le",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                str(mic_wav),
-            ]
-        else:
-            cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(resolved_video),
-                "-map",
-                f"0:a:{mic_idx}",
-                "-vn",
-                "-acodec",
-                "pcm_s16le",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                str(mic_wav),
-                "-map",
-                f"0:a:{game_idx}",
-                "-vn",
-                "-acodec",
-                "pcm_s16le",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                str(game_wav),
-            ]
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(resolved_video),
+            "-map",
+            f"0:a:{mic_idx}",
+            "-vn",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            str(mic_wav),
+        ]
+        if mic_idx != game_idx:
+            cmd.extend(
+                [
+                    "-map",
+                    f"0:a:{game_idx}",
+                    "-vn",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    str(game_wav),
+                ]
+            )
+        if sec_idx is not None:
+            cmd.extend(
+                [
+                    "-map",
+                    f"0:a:{sec_idx}",
+                    "-vn",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    str(sec_wav),
+                ]
+            )
 
         check_cancelled("rough_cut_extract", ctrl)
         with open(err_log, "wb") as ef:
@@ -343,8 +353,26 @@ def analyze_video_for_rough_cut(
         mic_array, mic_sr = load_wav_as_numpy(mic_wav)
         game_array, game_sr = load_wav_as_numpy(game_wav)
 
-        silences = analyze_mic_silences(mic_array, mic_sr, min_silence_sec=0.30)
+        mic_silences = analyze_mic_silences(mic_array, mic_sr, min_silence_sec=0.30)
         check_cancelled("rough_cut", ctrl)
+        if sec_idx is not None:
+            sec_array, sec_sr = load_wav_as_numpy(sec_wav)
+            sec_silences = analyze_mic_silences(sec_array, sec_sr, min_silence_sec=0.30)
+            check_cancelled("rough_cut", ctrl)
+            audio_dur = max(
+                len(mic_array) / float(max(1, mic_sr)),
+                len(sec_array) / float(max(1, sec_sr)),
+                float(probe["video"].get("sure_sn") or 0.0),
+            )
+            silences = merge_speech_activity_union(
+                mic_silences,
+                sec_silences,
+                duration_sec=audio_dur,
+                min_silence_sec=0.30,
+            )
+        else:
+            silences = mic_silences
+
         game_energy = analyze_action_peaks(game_array, game_sr)
         check_cancelled("rough_cut", ctrl)
 
@@ -354,6 +382,7 @@ def analyze_video_for_rough_cut(
             language=language,
             model_name=model_name,
             initial_prompt=initial_prompt,
+            secondary_audio_stream_index=sec_idx,
         )
         tr_res: TranscriptResult | None = None
         if use_cache and tr_cache.is_file():
@@ -367,6 +396,56 @@ def analyze_video_for_rough_cut(
                 tr_res = None
 
         if tr_res is None:
+            whisper_audio = mic_array
+            if sec_idx is not None:
+                # Mix ONLY the two speech tracks (mic + Discord) into a temporary 16kHz mono WAV
+                mix_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(mic_wav),
+                    "-i",
+                    str(sec_wav),
+                    "-filter_complex",
+                    "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
+                    "-map",
+                    "[aout]",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    str(speech_mix_wav),
+                ]
+                check_cancelled("rough_cut_extract", ctrl)
+                with open(err_log, "wb") as ef:
+                    mix_proc = subprocess.Popen(
+                        mix_cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=ef,
+                        creationflags=SUBPROCESS_FLAGS,
+                    )
+                    if ctrl is not None:
+                        ctrl.register_proc(mix_proc)
+                    try:
+                        mix_ret = wait_proc_cancellable(
+                            mix_proc, stage="rough_cut_extract", controller=ctrl
+                        )
+                    except OperationCancelled:
+                        raise
+                    finally:
+                        if ctrl is not None:
+                            ctrl.unregister_proc(mix_proc)
+                if mix_ret != 0:
+                    err_tail = err_log.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    raise RuntimeError(
+                        f"FFmpeg speech mix failed (exit {mix_ret}):\n{err_tail}"
+                    )
+                whisper_audio, _ = load_wav_as_numpy(speech_mix_wav)
+
             if progress_callback is not None:
                 progress_callback(0.26, "transcribing")
 
@@ -377,7 +456,7 @@ def analyze_video_for_rough_cut(
                     progress_callback(0.26 + 0.54 * ratio, "transcribing")
 
             tr_res = transcriber.transcribe_numpy(
-                audio_array=mic_array,
+                audio_array=whisper_audio,
                 video_name=resolved_video.name,
                 language=language,
                 initial_prompt=initial_prompt,
@@ -510,6 +589,26 @@ def build_rough_cut_plan(
             if group:
                 _append_speech_group(group, z_start, z_end, intervals)
 
+        # Dual-speech OR/union intervals (when secondary Discord track is enabled)
+        union_speech = (analysis_data.get("sessizlikler") or {}).get("aktif_konusma_araliklari") or []
+        if union_speech:
+            z_active: list[tuple[float, float]] = []
+            for item in union_speech:
+                ab = max(z_start, float(item["baslangic"]))
+                ae = min(z_end, float(item["bitis"]))
+                if ae > ab:
+                    z_active.append((ab, ae))
+            if z_active:
+                z_active.sort(key=lambda pair: pair[0])
+                grp_b, grp_e = z_active[0]
+                for ab, ae in z_active[1:]:
+                    if (ab - grp_e) <= max_silence:
+                        grp_e = max(grp_e, ae)
+                    else:
+                        intervals.append((max(z_start, grp_b - pad_start), min(z_end, grp_e + pad_end)))
+                        grp_b, grp_e = ab, ae
+                intervals.append((max(z_start, grp_b - pad_start), min(z_end, grp_e + pad_end)))
+
         for sec in sorted(peak_sec_set):
             if z_start <= sec < z_end:
                 intervals.append(
@@ -561,7 +660,7 @@ def build_rough_cut_plan(
                     reason = f"Long continuous segment ({dur:.1f}s > {control_max_duration:.0f}s): \"{preview}\""
             else:
                 label = "Anlatim"
-                reason = f"Dialogue: \"{preview}\""
+                reason = f"Dialogue: \"{preview}\"" if preview else "Speech activity (Mic / Discord)"
 
             clips.append(
                 {
@@ -620,6 +719,7 @@ def build_rough_cut_plan(
         "ses_kanallari": {
             "mikrofon_kanal_no": analysis_data["ses_kanallari"]["mikrofon_kanal_no"],
             "oyun_kanal_no": analysis_data["ses_kanallari"]["oyun_kanal_no"],
+            "ikincil_konusma_kanal_no": analysis_data["ses_kanallari"].get("ikincil_konusma_kanal_no"),
             "miks_kanal_no": analysis_data["ses_kanallari"]["miks_kanal_no"],
             "toplam_ses_akisi": len(analysis_data["ses_kanallari"]["kanallar"]),
         },
