@@ -60,8 +60,9 @@ def export_premiere_xml(
     output_xml_path: Path,
     include_mix: bool = False,
     reuse_wav: bool = True,
+    vertical_9x16: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
-    """Export rough cut plan to Adobe Premiere Pro XMEML v5 (.xml) with V1+A1+A2 <link> locking."""
+    """Export rough cut or Shorts plan to Adobe Premiere Pro XMEML v5 (.xml) with V1+A1+A2 <link> locking."""
     if isinstance(plan_or_path, Path):
         plan = json.loads(plan_or_path.read_text(encoding="utf-8"))
     else:
@@ -132,7 +133,11 @@ def export_premiere_xml(
 
     xmeml = ET.Element("xmeml", {"version": "5"})
     sequence = ET.SubElement(xmeml, "sequence", {"id": "sequence-kliptakt-1"})
-    ET.SubElement(sequence, "name").text = f"{video_path.stem} - KlipTakt"
+    ET.SubElement(sequence, "name").text = (
+        f"{video_path.stem} - KlipTakt Shorts (9:16)"
+        if vertical_9x16
+        else f"{video_path.stem} - KlipTakt"
+    )
     ET.SubElement(sequence, "duration").text = str(timeline_cursor)
     _append_rate(sequence, timebase, is_ntsc)
     _append_timecode(sequence, timebase, is_ntsc)
@@ -144,8 +149,8 @@ def export_premiere_xml(
     v_format = ET.SubElement(video_sec, "format")
     v_sc = ET.SubElement(v_format, "samplecharacteristics")
     _append_rate(v_sc, timebase, is_ntsc)
-    ET.SubElement(v_sc, "width").text = str(media["width"])
-    ET.SubElement(v_sc, "height").text = str(media["height"])
+    ET.SubElement(v_sc, "width").text = "1080" if vertical_9x16 else str(media["width"])
+    ET.SubElement(v_sc, "height").text = "1920" if vertical_9x16 else str(media["height"])
     ET.SubElement(v_sc, "anamorphic").text = "FALSE"
     ET.SubElement(v_sc, "pixelaspectratio").text = "square"
     ET.SubElement(v_sc, "fielddominance").text = "none"

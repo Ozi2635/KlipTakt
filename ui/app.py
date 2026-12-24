@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -52,11 +53,21 @@ from core.audio_analyzer import (
 )
 from core.rough_cut import analyze_video_for_rough_cut, build_rough_cut_plan
 from core.shorts_ai import (
+    SelectedShortClip,
     select_clips_fast_no_ai,
     select_clips_gemini,
     select_clips_ollama,
 )
-from core.shorts_render import render_short_video, save_short_metadata_txt
+from core.shorts_montage import (
+    build_montage_nle_plan,
+    build_montage_sequences,
+    build_short_nle_plan,
+)
+from core.shorts_render import (
+    render_montage_video,
+    render_short_video,
+    save_short_metadata_txt,
+)
 from core.subtitle_gen import generate_ass_subtitles
 from core.transcriber import (
     TranscriptResult,
@@ -246,15 +257,178 @@ class ProcessingWorker(QThread):
         )
 
         engine = self.settings.shorts_engine
+        style = self.settings.shorts_style
+        out_mode = self.settings.shorts_output_mode
+        if out_mode not in (
+            "mp4_only",
+            "mp4_davinci",
+            "mp4_premiere",
+            "davinci_only",
+            "premiere_only",
+        ):
+            out_mode = "mp4_davinci"
+        want_mp4 = out_mode in ("mp4_only", "mp4_davinci", "mp4_premiere")
+        want_davinci = out_mode in ("mp4_davinci", "davinci_only")
+        want_premiere = out_mode in ("mp4_premiere", "premiere_only")
         action_energy: dict[str, Any] | None = None
+        created_files: list[str] = []
+        mp4_count = 0
+        xml_count = 0
+        txt_count = 0
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
 
+            if style == "montage":
+                transcript: TranscriptResult | None = None
+                if tr_cache.is_file():
+                    cached = TranscriptResult.load_json(tr_cache)
+                    if cached.segments or cached.checked_with_retry:
+                        transcript = cached
+                if transcript is None and self.settings.shorts_engine != "fast":
+                    self.progress.emit(6, "status_extracting_audio", {})
+                    mic_wav = tmp_path / "shorts_mic_16k.wav"
+                    extract_16k_mono_wav(
+                        self.video_path, mic_wav, audio_stream_index=mic_stream_idx
+                    )
+                    self.progress.emit(14, "status_transcribing", {})
+                    transcript = transcribe_in_subprocess(
+                        wav_path=mic_wav,
+                        output_json_path=tr_cache,
+                        video_name=self.video_path.name,
+                        model_name="large-v3",
+                        device=self.settings.hardware,
+                        language=self.settings.speech_lang,
+                        initial_prompt=self.settings.initial_prompt,
+                        progress_callback=lambda r: self.progress.emit(
+                            14 + int(round(r * 26)), "status_transcribing", {}
+                        ),
+                    )
+
+                self.progress.emit(42, "status_analyzing_peaks", {})
+                game_wav = tmp_path / "shorts_game_16k.wav"
+                extract_16k_mono_wav(
+                    self.video_path, game_wav, audio_stream_index=game_stream_idx
+                )
+                game_arr, game_sr = load_wav_as_numpy(game_wav)
+                action_energy = analyze_action_peaks(game_arr, game_sr)
+
+                self.progress.emit(54, "status_selecting_shorts", {})
+                vid_info = probe["video"]
+                sequences = build_montage_sequences(
+                    video_path=self.video_path,
+                    action_energy=action_energy,
+                    transcript=transcript,
+                    video_width=int(vid_info.get("genislik") or 1920),
+                    video_height=int(vid_info.get("yukseklik") or 1080),
+                    duration_sec=float(vid_info.get("sure_sn") or 0.0),
+                    target_min_sec=35.0,
+                    target_max_sec=50.0,
+                    max_montages=3,
+                    enable_visual_check=True,
+                    progress_callback=lambda r: self.progress.emit(
+                        54 + int(round(r * 20)), "status_selecting_shorts", {}
+                    ),
+                )
+                if not sequences:
+                    self.progress.emit(100, "status_selecting_shorts", {})
+                    self.completed.emit(
+                        "shorts",
+                        {"count": 0, "output_dir": str(out_dir)},
+                    )
+                    return
+
+                total = len(sequences)
+                stem = self.video_path.stem
+                status_step = "status_rendering_short" if want_mp4 else "status_exporting_xml"
+                for idx, seq in enumerate(sequences, start=1):
+                    pct = 75 + int(round(((idx - 1) / total) * 24))
+                    self.progress.emit(
+                        pct,
+                        status_step,
+                        {"current": idx, "total": total} if want_mp4 else {},
+                    )
+                    out_mp4 = out_dir / f"{stem}_montage_{idx:02d}.mp4"
+                    out_txt = out_dir / f"{stem}_montage_{idx:02d}.txt"
+
+                    if want_mp4:
+                        render_montage_video(
+                            source_video=self.video_path,
+                            hits=seq.hits,
+                            output_mp4_path=out_mp4,
+                            audio_stream_indices=[game_stream_idx, mic_stream_idx],
+                            tmp_dir=tmp_path,
+                        )
+                        created_files.append(out_mp4.name)
+                        mp4_count += 1
+
+                    summary_clip = SelectedShortClip(
+                        start_str=format_hh_mm_ss(seq.window_start_sec),
+                        end_str=format_hh_mm_ss(seq.window_end_sec),
+                        start_sec=seq.window_start_sec,
+                        end_sec=seq.window_start_sec + seq.total_duration_sec,
+                        title=seq.title,
+                        description=seq.description,
+                        reason=seq.reason,
+                    )
+                    save_short_metadata_txt(
+                        clip=summary_clip,
+                        txt_path=out_txt,
+                        labels=self.txt_labels,
+                    )
+                    created_files.append(out_txt.name)
+                    txt_count += 1
+
+                    if want_davinci or want_premiere:
+                        nle_plan = build_montage_nle_plan(self.video_path, seq, tracks)
+                        if want_davinci:
+                            fcpxml_path = out_dir / f"{stem}_montage_{idx:02d}.fcpxml"
+                            export_davinci_fcpxml(
+                                nle_plan,
+                                fcpxml_path,
+                                reuse_wav=True,
+                                vertical_9x16=True,
+                            )
+                            created_files.append(fcpxml_path.name)
+                            xml_count += 1
+                        if want_premiere:
+                            xml_path = out_dir / f"{stem}_montage_{idx:02d}.xml"
+                            export_premiere_xml(
+                                nle_plan,
+                                xml_path,
+                                reuse_wav=True,
+                                vertical_9x16=True,
+                            )
+                            created_files.append(xml_path.name)
+                            xml_count += 1
+
+                self.progress.emit(
+                    100,
+                    status_step,
+                    {"current": total, "total": total} if want_mp4 else {},
+                )
+                self.completed.emit(
+                    "shorts",
+                    {
+                        "count": total,
+                        "mp4_count": mp4_count,
+                        "xml_count": xml_count,
+                        "txt_count": txt_count,
+                        "files": created_files,
+                        "output_mode": out_mode,
+                        "output_dir": str(out_dir),
+                    },
+                )
+                return
+
+            transcript: TranscriptResult | None = None
             if tr_cache.is_file():
-                self.progress.emit(45, "status_cache_hit", {})
-                transcript = TranscriptResult.load_json(tr_cache)
-            else:
+                cached = TranscriptResult.load_json(tr_cache)
+                if cached.segments or cached.checked_with_retry:
+                    self.progress.emit(45, "status_cache_hit", {})
+                    transcript = cached
+
+            if transcript is None:
                 self.progress.emit(6, "status_extracting_audio", {})
                 mic_wav = tmp_path / "shorts_mic_16k.wav"
                 extract_16k_mono_wav(self.video_path, mic_wav, audio_stream_index=mic_stream_idx)
@@ -275,7 +449,7 @@ class ProcessingWorker(QThread):
                     ),
                 )
 
-            if engine == "fast":
+            if engine == "fast" or not transcript.segments:
                 self.progress.emit(54, "status_analyzing_peaks", {})
                 game_wav = tmp_path / "shorts_game_16k.wav"
                 extract_16k_mono_wav(self.video_path, game_wav, audio_stream_index=game_stream_idx)
@@ -283,7 +457,14 @@ class ProcessingWorker(QThread):
                 action_energy = analyze_action_peaks(game_arr, game_sr)
 
             self.progress.emit(58, "status_selecting_shorts", {})
-            if engine == "ollama":
+            if not transcript.segments:
+                clips = select_clips_fast_no_ai(
+                    transcript=transcript,
+                    action_energy=action_energy,
+                    min_duration=35,
+                    max_duration=50,
+                )
+            elif engine == "ollama":
                 clips = select_clips_ollama(
                     transcript=transcript,
                     model_name=self.settings.ollama_model,
@@ -322,43 +503,86 @@ class ProcessingWorker(QThread):
 
             total = len(clips)
             stem = self.video_path.stem
+            status_step = "status_rendering_short" if want_mp4 else "status_exporting_xml"
             for idx, clip in enumerate(clips, start=1):
                 pct = 75 + int(round(((idx - 1) / total) * 24))
                 self.progress.emit(
                     pct,
-                    "status_rendering_short",
-                    {"current": idx, "total": total},
-                )
-                # Pure ASCII temporary ASS filename avoids libass filter escaping issues
-                ass_path = tmp_path / f"sub_clip_{idx:02d}.ass"
-                line_count = generate_ass_subtitles(
-                    transcript=transcript,
-                    clip_start_sec=clip.start_sec,
-                    clip_end_sec=clip.end_sec,
-                    ass_path=ass_path,
-                    margin_v=self.settings.subtitle_margin_v,
+                    status_step,
+                    {"current": idx, "total": total} if want_mp4 else {},
                 )
 
                 out_mp4 = out_dir / f"{stem}_shorts_{idx:02d}.mp4"
                 out_txt = out_dir / f"{stem}_shorts_{idx:02d}.txt"
 
-                render_short_video(
-                    source_video=self.video_path,
-                    clip=clip,
-                    ass_subtitle_path=ass_path,
-                    output_mp4_path=out_mp4,
-                    burn_subtitles=line_count > 0,
-                )
+                if want_mp4:
+                    # Pure ASCII temporary ASS filename avoids libass filter escaping issues
+                    ass_path = tmp_path / f"sub_clip_{idx:02d}.ass"
+                    line_count = generate_ass_subtitles(
+                        transcript=transcript,
+                        clip_start_sec=clip.start_sec,
+                        clip_end_sec=clip.end_sec,
+                        ass_path=ass_path,
+                        margin_v=self.settings.subtitle_margin_v,
+                    )
+                    render_short_video(
+                        source_video=self.video_path,
+                        clip=clip,
+                        ass_subtitle_path=ass_path,
+                        output_mp4_path=out_mp4,
+                        burn_subtitles=line_count > 0,
+                        audio_stream_indices=[game_stream_idx, mic_stream_idx],
+                    )
+                    created_files.append(out_mp4.name)
+                    mp4_count += 1
+
                 save_short_metadata_txt(
                     clip=clip,
                     txt_path=out_txt,
                     labels=self.txt_labels,
                 )
+                created_files.append(out_txt.name)
+                txt_count += 1
 
-        self.progress.emit(100, "status_rendering_short", {"current": total, "total": total})
+                if want_davinci or want_premiere:
+                    nle_plan = build_short_nle_plan(self.video_path, clip, tracks)
+                    if want_davinci:
+                        fcpxml_path = out_dir / f"{stem}_shorts_{idx:02d}.fcpxml"
+                        export_davinci_fcpxml(
+                            nle_plan,
+                            fcpxml_path,
+                            reuse_wav=True,
+                            vertical_9x16=True,
+                        )
+                        created_files.append(fcpxml_path.name)
+                        xml_count += 1
+                    if want_premiere:
+                        xml_path = out_dir / f"{stem}_shorts_{idx:02d}.xml"
+                        export_premiere_xml(
+                            nle_plan,
+                            xml_path,
+                            reuse_wav=True,
+                            vertical_9x16=True,
+                        )
+                        created_files.append(xml_path.name)
+                        xml_count += 1
+
+        self.progress.emit(
+            100,
+            status_step,
+            {"current": total, "total": total} if want_mp4 else {},
+        )
         self.completed.emit(
             "shorts",
-            {"count": len(clips), "output_dir": str(out_dir)},
+            {
+                "count": len(clips),
+                "mp4_count": mp4_count,
+                "xml_count": xml_count,
+                "txt_count": txt_count,
+                "files": created_files,
+                "output_mode": out_mode,
+                "output_dir": str(out_dir),
+            },
         )
 
 
@@ -657,14 +881,36 @@ class KlipTaktWindow(QMainWindow):
 
         lp_lay.addWidget(file_card)
 
-        # Single-line clickable track summary (Rough Cut mode only)
+        # Single-line clickable pill bar (Track + Shorts Mode + Shorts Output)
         track_row = QHBoxLayout()
+        track_row.setSpacing(8)
         track_row.addStretch(1)
         self.btn_track_summary = QPushButton()
         self.btn_track_summary.setObjectName("TrackPill")
+        self.btn_track_summary.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
         self.btn_track_summary.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_track_summary.clicked.connect(self._open_track_picker)
         track_row.addWidget(self.btn_track_summary)
+
+        self.btn_shorts_mode = QPushButton()
+        self.btn_shorts_mode.setObjectName("TrackPill")
+        self.btn_shorts_mode.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.btn_shorts_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_shorts_mode.clicked.connect(self._open_shorts_mode_menu)
+        track_row.addWidget(self.btn_shorts_mode)
+
+        self.btn_shorts_output = QPushButton()
+        self.btn_shorts_output.setObjectName("TrackPill")
+        self.btn_shorts_output.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.btn_shorts_output.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_shorts_output.clicked.connect(self._open_shorts_output_menu)
+        track_row.addWidget(self.btn_shorts_output)
         track_row.addStretch(1)
         lp_lay.addLayout(track_row)
 
@@ -762,12 +1008,16 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_drop_sub.setText(self.i18n.t("drop_subtitle"))
         self.btn_remove_file.setToolTip(self.i18n.t("remove_file_tooltip"))
         self.btn_track_summary.setToolTip(self.i18n.t("track_summary_tooltip"))
+        self.btn_shorts_mode.setToolTip(self.i18n.t("shorts_mode_tooltip"))
+        self.btn_shorts_output.setToolTip(self.i18n.t("shorts_output_tooltip"))
 
         self.btn_start.setText(self.i18n.t("btn_start"))
         self.btn_open_output.setText(self.i18n.t("btn_open_output"))
         self.btn_run_again.setText(self.i18n.t("btn_new_run"))
 
         self._refresh_track_pill_text()
+        self._refresh_shorts_mode_pill()
+        self._refresh_shorts_output_pill()
         self._refresh_bottom_info_line()
 
     def _switch_mode(self, mode: str) -> None:
@@ -793,7 +1043,11 @@ class KlipTaktWindow(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
-        self.btn_track_summary.setVisible(is_rough and self.current_video is not None)
+        self.btn_track_summary.setVisible(self.current_video is not None)
+        self.btn_shorts_mode.setVisible((not is_rough) and self.current_video is not None)
+        self.btn_shorts_output.setVisible((not is_rough) and self.current_video is not None)
+        self._refresh_shorts_mode_pill()
+        self._refresh_shorts_output_pill()
         self._refresh_bottom_info_line()
 
     def _refresh_bottom_info_line(self) -> None:
@@ -816,6 +1070,9 @@ class KlipTaktWindow(QMainWindow):
                 )
             )
         else:
+            if self.settings.shorts_style == "montage":
+                self.lbl_bottom_info.setText(self.i18n.t("info_shorts_montage"))
+                return
             eng = self.settings.shorts_engine
             if eng == "ollama":
                 eng_txt = self.i18n.t("engine_short_ollama", model=self.settings.ollama_model)
@@ -862,7 +1119,11 @@ class KlipTaktWindow(QMainWindow):
 
         self.btn_track_summary.setText(self.i18n.t("probing_tracks"))
         self.btn_track_summary.setEnabled(False)
-        self.btn_track_summary.setVisible(self.active_mode == "rough_cut")
+        self.btn_track_summary.setVisible(True)
+        self.btn_shorts_mode.setVisible(self.active_mode == "shorts")
+        self.btn_shorts_output.setVisible(self.active_mode == "shorts")
+        self._refresh_shorts_mode_pill()
+        self._refresh_shorts_output_pill()
 
         self.drop_zone.set_has_file(True)
         self.center_stack.setCurrentIndex(1)
@@ -945,6 +1206,109 @@ class KlipTaktWindow(QMainWindow):
             if self.bottom_stack.currentIndex() == 2:
                 self.bottom_stack.setCurrentIndex(0)
 
+    def _refresh_shorts_mode_pill(self) -> None:
+        is_montage = self.settings.shorts_style == "montage"
+        mode_lbl = self.i18n.t(
+            "shorts_mode_short_montage" if is_montage else "shorts_mode_short_story"
+        )
+        self.btn_shorts_mode.setText(self.i18n.t("shorts_mode_pill_fmt", mode=mode_lbl))
+
+    def _open_shorts_mode_menu(self) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        is_montage = self.settings.shorts_style == "montage"
+        menu = QMenu(self)
+
+        story_prefix = "✓  " if not is_montage else "    "
+        montage_prefix = "✓  " if is_montage else "    "
+
+        act_story = QAction(story_prefix + self.i18n.t("shorts_menu_story"), menu)
+        act_story.setCheckable(True)
+        act_story.setChecked(not is_montage)
+
+        act_montage = QAction(montage_prefix + self.i18n.t("shorts_menu_montage"), menu)
+        act_montage.setCheckable(True)
+        act_montage.setChecked(is_montage)
+
+        menu.addAction(act_story)
+        menu.addAction(act_montage)
+
+        chosen = menu.exec(
+            self.btn_shorts_mode.mapToGlobal(self.btn_shorts_mode.rect().bottomLeft())
+        )
+        if chosen is act_story:
+            new_style = "story"
+        elif chosen is act_montage:
+            new_style = "montage"
+        else:
+            return
+
+        if new_style != self.settings.shorts_style:
+            self.settings.shorts_style = new_style
+            self.settings.save()
+        self._refresh_shorts_mode_pill()
+        self._refresh_bottom_info_line()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
+
+    def _refresh_shorts_output_pill(self) -> None:
+        valid = {
+            "mp4_only",
+            "mp4_davinci",
+            "mp4_premiere",
+            "davinci_only",
+            "premiere_only",
+        }
+        cur = self.settings.shorts_output_mode
+        if cur not in valid:
+            cur = "mp4_davinci"
+        out_lbl = self.i18n.t(f"shorts_out_short_{cur}")
+        self.btn_shorts_output.setText(self.i18n.t("shorts_output_pill_fmt", out=out_lbl))
+
+    def _open_shorts_output_menu(self) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        cur = self.settings.shorts_output_mode
+        menu = QMenu(self)
+
+        action_map: dict[QAction, str] = {}
+        mp4_group = ("mp4_only", "mp4_davinci", "mp4_premiere")
+        xml_group = ("davinci_only", "premiere_only")
+
+        for code in mp4_group:
+            active = cur == code
+            prefix = "✓  " if active else "    "
+            act = QAction(prefix + self.i18n.t(f"shorts_out_menu_{code}"), menu)
+            act.setCheckable(True)
+            act.setChecked(active)
+            menu.addAction(act)
+            action_map[act] = code
+
+        menu.addSeparator()
+
+        for code in xml_group:
+            active = cur == code
+            prefix = "✓  " if active else "    "
+            act = QAction(prefix + self.i18n.t(f"shorts_out_menu_{code}"), menu)
+            act.setCheckable(True)
+            act.setChecked(active)
+            menu.addAction(act)
+            action_map[act] = code
+
+        chosen = menu.exec(
+            self.btn_shorts_output.mapToGlobal(self.btn_shorts_output.rect().bottomLeft())
+        )
+        new_mode = action_map.get(chosen)
+        if not new_mode:
+            return
+        if new_mode != self.settings.shorts_output_mode:
+            self.settings.shorts_output_mode = new_mode
+            self.settings.save()
+        self._refresh_shorts_output_pill()
+        self._refresh_bottom_info_line()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
+
     def _clear_video(self) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
             return
@@ -1008,6 +1372,8 @@ class KlipTaktWindow(QMainWindow):
         self.btn_settings.setEnabled(not locked)
         self.btn_remove_file.setEnabled(not locked)
         self.btn_track_summary.setEnabled((not locked) and len(self.current_tracks) >= 1)
+        self.btn_shorts_mode.setEnabled(not locked)
+        self.btn_shorts_output.setEnabled(not locked)
 
     def _on_worker_progress(self, pct: int, status_key: str, params: dict[str, Any]) -> None:
         self.progress_bar.setValue(max(0, min(100, pct)))
@@ -1030,10 +1396,38 @@ class KlipTaktWindow(QMainWindow):
             )
         else:
             count = int(result.get("count", 0))
-            if count > 0:
-                self.lbl_done_summary.setText(self.i18n.t("done_shorts", count=count))
-            else:
+            if count <= 0:
                 self.lbl_done_summary.setText(self.i18n.t("done_shorts_empty"))
+            else:
+                mp4_c = int(result.get("mp4_count", 0))
+                xml_c = int(result.get("xml_count", 0))
+                txt_c = int(result.get("txt_count", 0))
+                files = list(result.get("files") or [])
+                parts: list[str] = []
+                if mp4_c > 0:
+                    parts.append(f"{mp4_c} MP4")
+                if xml_c > 0:
+                    ext_tags = []
+                    if any(str(f).endswith(".fcpxml") for f in files):
+                        ext_tags.append(".fcpxml")
+                    if any(str(f).endswith(".xml") for f in files):
+                        ext_tags.append(".xml")
+                    ext_str = "/".join(ext_tags) if ext_tags else "XML"
+                    parts.append(f"{xml_c} {ext_str}")
+                if txt_c > 0:
+                    parts.append(f"{txt_c} .txt")
+                if parts:
+                    summary = " · ".join(parts)
+                    if files:
+                        preview = ", ".join(str(f) for f in files[:3])
+                        if len(files) > 3:
+                            preview += f" (+{len(files) - 3})"
+                        summary = f"{summary} ({preview})"
+                    self.lbl_done_summary.setText(
+                        self.i18n.t("done_shorts_files", summary=summary)
+                    )
+                else:
+                    self.lbl_done_summary.setText(self.i18n.t("done_shorts", count=count))
 
         self.bottom_stack.setCurrentIndex(2)
 

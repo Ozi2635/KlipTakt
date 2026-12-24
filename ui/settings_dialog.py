@@ -212,6 +212,24 @@ class SettingsDialog(QDialog):
         form_shorts.setHorizontalSpacing(18)
         form_shorts.setVerticalSpacing(10)
 
+        self.combo_shorts_style = QComboBox()
+        self.combo_shorts_style.addItem(self.i18n.t("shorts_style_story"), "story")
+        self.combo_shorts_style.addItem(self.i18n.t("shorts_style_montage"), "montage")
+        self._select_combo_data(self.combo_shorts_style, self.settings.shorts_style)
+        form_shorts.addRow(self.i18n.t("lbl_shorts_style"), self.combo_shorts_style)
+
+        self.combo_shorts_output = QComboBox()
+        for code in (
+            "mp4_only",
+            "mp4_davinci",
+            "mp4_premiere",
+            "davinci_only",
+            "premiere_only",
+        ):
+            self.combo_shorts_output.addItem(self.i18n.t(f"shorts_out_menu_{code}"), code)
+        self._select_combo_data(self.combo_shorts_output, self.settings.shorts_output_mode)
+        form_shorts.addRow(self.i18n.t("lbl_shorts_output"), self.combo_shorts_output)
+
         wiz_row = QHBoxLayout()
         self.lbl_current_engine = QLabel(self._format_engine_label())
         self.lbl_current_engine.setStyleSheet("color: #7DD3FC; font-weight: 600;")
@@ -367,6 +385,10 @@ class SettingsDialog(QDialog):
         self.settings.custom_action_post = round(self.sp_action_post.value(), 2)
         self.settings.custom_control_max = round(self.sp_control_max.value(), 1)
 
+        self.settings.shorts_style = str(self.combo_shorts_style.currentData() or "story")
+        self.settings.shorts_output_mode = str(
+            self.combo_shorts_output.currentData() or "mp4_davinci"
+        )
         self.settings.initial_prompt = self.edit_initial_prompt.text().strip()
         self.settings.subtitle_margin_v = int(self.sp_margin_v.value())
 

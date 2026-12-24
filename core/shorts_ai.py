@@ -439,10 +439,11 @@ def select_clips_fast_no_ai(
     max_duration: int = 50,
     progress_callback: Callable[[float], None] | None = None,
 ) -> list[SelectedShortClip]:
-    """Zero-VRAM / Zero-API clip selector combining speech density + audio energy peaks."""
+    """Zero-VRAM / Zero-API clip selector combining speech density + audio energy peaks.
+    When speech segments are empty (pure gameplay / muted mic), falls back to sliding
+    audio-action-peak windows.
+    """
     segs = transcript.segments
-    if not segs:
-        return []
 
     per_sec_map: dict[int, dict[str, Any]] = {}
     if action_energy and "saniye_bazli" in action_energy:
@@ -454,6 +455,80 @@ def select_clips_fast_no_ai(
     is_cjk = lang_key in {"zh", "ja", "ko"}
 
     candidates: list[tuple[float, SelectedShortClip]] = []
+
+    if not segs:
+        if not per_sec_map:
+            return []
+        total_dur = max(transcript.duration_sec, float(max(per_sec_map.keys()) + 1))
+        win_dur = min(float(max_duration), max(float(min_duration), 42.0))
+        if total_dur < 12.0:
+            return []
+        if total_dur < win_dur:
+            win_dur = total_dur
+        step_sec = 10.0
+        peak_candidates: list[tuple[float, SelectedShortClip]] = []
+        energy_only_candidates: list[tuple[float, SelectedShortClip]] = []
+        max_start = max(0.0, total_dur - win_dur)
+        cursor = 0.0
+        tag_prefix = tpl["tags"].split()[0] if tpl.get("tags") else "#shorts"
+        while cursor <= max_start + 0.01:
+            w_start = round(min(cursor, max_start), 3)
+            w_end = round(min(total_dur, w_start + win_dur), 3)
+            sec_lo = int(w_start)
+            sec_hi = int(w_end) + 1
+            peak_secs = 0
+            energy_vals: list[float] = []
+            for sec in range(sec_lo, sec_hi):
+                info = per_sec_map.get(sec)
+                if info:
+                    if info.get("aksiyon_piki"):
+                        peak_secs += 1
+                    p_db = float(info.get("peak_100ms_dbfs", -70.0))
+                    energy_vals.append(min(1.0, max(0.0, (p_db + 70.0) / 60.0)))
+            avg_energy = (sum(energy_vals) / len(energy_vals)) if energy_vals else 0.0
+            peak_ratio = min(1.0, peak_secs / max(5.0, (w_end - w_start) * 0.30))
+            score = 0.55 * peak_ratio + 0.45 * avg_energy
+            ts_label = format_hh_mm_ss(w_start)
+            clip_obj = SelectedShortClip(
+                start_str=ts_label,
+                end_str=format_hh_mm_ss(w_end),
+                start_sec=w_start,
+                end_sec=w_end,
+                title=f"Highlight {ts_label}",
+                description=f"{tag_prefix} — {ts_label}\n\n{tpl['tags']}",
+                reason=tpl["reason"].format(wps=0.0, peaks=peak_secs),
+            )
+            if peak_secs >= 1:
+                peak_candidates.append((score, clip_obj))
+            energy_only_candidates.append((score, clip_obj))
+            if max_start <= 0.0:
+                break
+            cursor += step_sec
+        candidates = peak_candidates if peak_candidates else energy_only_candidates
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        max_clips = max(1, min(10, int(total_dur // 240) + 1))
+        min_spacing = 15.0
+        selected_fallback: list[SelectedShortClip] = []
+        top_score = candidates[0][0] if candidates else 0.0
+        for score, clip in candidates:
+            if len(selected_fallback) >= max_clips:
+                break
+            if selected_fallback and score < top_score * 0.68:
+                break
+            overlaps = any(
+                not (
+                    clip.end_sec + min_spacing <= ex.start_sec
+                    or clip.start_sec >= ex.end_sec + min_spacing
+                )
+                for ex in selected_fallback
+            )
+            if not overlaps:
+                selected_fallback.append(clip)
+        selected_fallback.sort(key=lambda c: c.start_sec)
+        if progress_callback is not None:
+            progress_callback(1.0)
+        return selected_fallback
+
     n = len(segs)
 
     for i in range(n):

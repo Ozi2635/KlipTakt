@@ -106,6 +106,7 @@ class TranscriptResult:
     model: str
     device: str
     segments: list[TranscriptSegment] = field(default_factory=list)
+    checked_with_retry: bool = False
 
     def all_words_legacy(self) -> list[dict[str, Any]]:
         words: list[dict[str, Any]] = []
@@ -181,6 +182,7 @@ class TranscriptResult:
             model=str(data.get("model", "large-v3")),
             device=str(data.get("device", "auto")),
             segments=segments,
+            checked_with_retry=bool(data.get("checked_with_retry", False)),
         )
 
     @classmethod
@@ -318,20 +320,35 @@ class WhisperTranscriber:
         lang_arg = None if not language or language.lower() == "auto" else language.lower()
         prompt_arg = initial_prompt.strip() or None
         total_duration = max(0.1, len(audio_array) / 16000.0)
+        if len(audio_array) > 0:
+            abs_audio = np.abs(audio_array)
+            peak = float(np.max(abs_audio))
+            p995 = float(np.percentile(abs_audio, 99.5))
+        else:
+            peak = 0.0
+            p995 = 0.0
+        if 1e-4 < p995 < 0.45:
+            gain = min(12.0, 0.70 / p995)
+            audio_work = np.clip(audio_array * gain, -1.0, 1.0).astype(np.float32)
+        else:
+            audio_work = audio_array
 
-        def _run_once() -> tuple[list[TranscriptSegment], Any]:
+        def _run_once(
+            vad_threshold: float = 0.35,
+            min_silence_ms: int = 400,
+        ) -> tuple[list[TranscriptSegment], Any]:
             model = self._get_model()
             seg_iter, info = model.transcribe(
-                audio_array,
+                audio_work,
                 language=lang_arg,
                 task="transcribe",
                 initial_prompt=prompt_arg,
                 word_timestamps=True,
                 vad_filter=True,
                 vad_parameters={
-                    "min_silence_duration_ms": 400,
+                    "min_silence_duration_ms": min_silence_ms,
                     "speech_pad_ms": 200,
-                    "threshold": 0.45,
+                    "threshold": vad_threshold,
                 },
             )
             collected: list[TranscriptSegment] = []
@@ -366,14 +383,20 @@ class WhisperTranscriber:
                     progress_callback(ratio)
             return collected, info
 
+        def _run_with_retry() -> tuple[list[TranscriptSegment], Any]:
+            segs, inf = _run_once(vad_threshold=0.35, min_silence_ms=400)
+            if not segs and peak > 1e-3:
+                segs, inf = _run_once(vad_threshold=0.20, min_silence_ms=300)
+            return segs, inf
+
         try:
-            segments, info = _run_once()
+            segments, info = _run_with_retry()
         except RuntimeError:
             if self.device == "cuda":
                 self._model = None
                 self.device = "cpu"
                 self.compute_type = "int8"
-                segments, info = _run_once()
+                segments, info = _run_with_retry()
             else:
                 raise
 
@@ -392,6 +415,7 @@ class WhisperTranscriber:
             model=self.model_name,
             device=self.device,
             segments=segments,
+            checked_with_retry=True,
         )
 
 

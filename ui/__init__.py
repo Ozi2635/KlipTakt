@@ -93,6 +93,8 @@ class UserSettings:
     # Shorts settings
     shorts_wizard_completed: bool = False
     shorts_engine: str = "fast"  # "ollama" | "gemini" | "fast"
+    shorts_style: str = "story"  # "story" | "montage"
+    shorts_output_mode: str = "mp4_davinci"  # "mp4_only" | "mp4_davinci" | "mp4_premiere" | "davinci_only" | "premiere_only"
     ollama_model: str = "qwen2.5:7b"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
@@ -253,7 +255,7 @@ QPushButton#TrackPill {
     color: #7DD3FC;
     border: 1px solid rgba(56, 189, 248, 0.30);
     border-radius: 11px;
-    padding: 5px 16px;
+    padding: 5px 11px;
     font-size: 12px;
     font-weight: 500;
 }
@@ -375,5 +377,41 @@ QProgressBar::chunk {
 QScrollArea {
     border: none;
     background: transparent;
+}
+
+QMenu {
+    background-color: rgba(15, 23, 42, 0.96);
+    color: #F1F5F9;
+    border: 1px solid rgba(148, 163, 184, 0.26);
+    border-radius: 10px;
+    padding: 6px;
+}
+
+QMenu::item {
+    padding: 8px 18px 8px 14px;
+    border-radius: 7px;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+QMenu::item:selected {
+    background-color: rgba(14, 165, 233, 0.28);
+    color: #F8FAFC;
+}
+
+QMenu::item:checked {
+    color: #7DD3FC;
+    font-weight: 600;
+}
+
+QMenu::indicator {
+    width: 0px;
+    height: 0px;
+}
+
+QMenu::separator {
+    height: 1px;
+    background: rgba(148, 163, 184, 0.22);
+    margin: 5px 10px;
 }
 """

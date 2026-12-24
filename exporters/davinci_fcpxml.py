@@ -37,8 +37,9 @@ def export_davinci_fcpxml(
     output_fcpxml_path: Path,
     include_mix: bool = False,
     reuse_wav: bool = True,
+    vertical_9x16: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
-    """Export rough cut plan to DaVinci Resolve FCPXML v1.9 with synced lane='-1' WAV audio."""
+    """Export rough cut or Shorts plan to DaVinci Resolve FCPXML v1.9 with synced lane='-1' WAV audio."""
     if isinstance(plan_or_path, Path):
         plan = json.loads(plan_or_path.read_text(encoding="utf-8"))
     else:
@@ -96,6 +97,22 @@ def export_davinci_fcpxml(
         },
     )
 
+    seq_format_id = "r1"
+    if vertical_9x16:
+        seq_format_id = "r_vert"
+        ET.SubElement(
+            resources,
+            "format",
+            {
+                "id": "r_vert",
+                "name": f"FFVideoFormat1080x1920p{fps_int}",
+                "frameDuration": frame_dur,
+                "width": "1080",
+                "height": "1920",
+                "colorSpace": "1-1-1 (Rec. 709)",
+            },
+        )
+
     video_asset = ET.SubElement(
         resources,
         "asset",
@@ -133,13 +150,27 @@ def export_davinci_fcpxml(
         ET.SubElement(aux_asset, "media-rep", {"kind": "original-media", "src": aux["fcpxml_uri"]})
 
     library = ET.SubElement(fcpxml, "library")
-    event = ET.SubElement(library, "event", {"name": "KlipTakt Rough Cut"})
-    project = ET.SubElement(event, "project", {"name": f"{video_path.stem} - KlipTakt"})
+    event = ET.SubElement(
+        library,
+        "event",
+        {"name": "KlipTakt Shorts 9:16" if vertical_9x16 else "KlipTakt Rough Cut"},
+    )
+    project = ET.SubElement(
+        event,
+        "project",
+        {
+            "name": (
+                f"{video_path.stem} - KlipTakt Shorts"
+                if vertical_9x16
+                else f"{video_path.stem} - KlipTakt"
+            )
+        },
+    )
     sequence = ET.SubElement(
         project,
         "sequence",
         {
-            "format": "r1",
+            "format": seq_format_id,
             "duration": "0s",
             "tcStart": "0s",
             "tcFormat": "NDF",
