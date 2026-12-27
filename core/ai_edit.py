@@ -19,22 +19,18 @@ import urllib.request
 
 from core.audio_analyzer import silences_to_speech_intervals
 from core.cancellation import OperationCancelled, check_cancelled
+from core.gemini_models import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_FALLBACK_MODELS as _GEMINI_FALLBACK_MODELS,
+    GEMINI_MODEL_CHOICES,
+    GeminiAPIError,
+    build_gemini_candidate_models,
+    is_gemini_auth_error,
+    is_gemini_model_unavailable_error,
+    is_gemini_quota_error,
+)
 from core.logging_utils import append_diag_log
 from core.rough_cut import _filter_whisper_words, _mm_ss, _text_preview
-
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
-GEMINI_MODEL_CHOICES: tuple[str, ...] = (
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-)
-_GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-)
 
 AGGRESSIVENESS_MAX_DROP: dict[str, float] = {
     "light": 0.30,
@@ -748,17 +744,7 @@ def select_drops_gemini(
 
     if not api_key or not api_key.strip():
         _log_ai_edit("gemini_missing_key")
-        return _finalize_selection(
-            blocks=blocks,
-            votes_by_id=votes_by_id,
-            aggressiveness=aggressiveness,
-            engine="gemini",
-            windows_total=len(windows),
-            windows_processed=0,
-            windows_kept_failsafe=len(windows),
-            anomaly_windows_rejected=0,
-            last_error="Gemini API key is missing.",
-        )
+        raise GeminiAPIError("missing_key", "Gemini API key is missing.")
 
     try:
         from google import genai
@@ -781,27 +767,15 @@ def select_drops_gemini(
     except Exception as exc:
         err_msg = f"Gemini client init failed: {exc}"
         _log_ai_edit(f"gemini_init_err err={exc}")
-        return _finalize_selection(
-            blocks=blocks,
-            votes_by_id=votes_by_id,
-            aggressiveness=aggressiveness,
-            engine="gemini",
-            windows_total=len(windows),
-            windows_processed=0,
-            windows_kept_failsafe=len(windows),
-            anomaly_windows_rejected=0,
-            last_error=err_msg,
-        )
+        raise GeminiAPIError("init", err_msg) from exc
 
-    candidate_models: list[str] = []
-    for m in (model_name.strip(), *_GEMINI_FALLBACK_MODELS):
-        if m and m not in candidate_models:
-            candidate_models.append(m)
+    candidate_models = build_gemini_candidate_models(model_name)
 
     windows_processed = 0
     windows_kept_failsafe = 0
     anomaly_rejected = 0
     last_error = ""
+    saw_quota_error = False
 
     for w_idx, (w_start, w_end) in enumerate(windows):
         check_cancelled("ai_edit_gemini")
@@ -813,6 +787,7 @@ def select_drops_gemini(
             spoken_lang=spoken_lang,
         )
         response = None
+        succeeded_model = ""
         last_win_err = ""
         for active_model in candidate_models:
             check_cancelled("ai_edit_gemini")
@@ -830,6 +805,7 @@ def select_drops_gemini(
                         ),
                     )
                     check_cancelled("ai_edit_gemini")
+                    succeeded_model = active_model
                     break
                 except OperationCancelled:
                     raise
@@ -837,7 +813,16 @@ def select_drops_gemini(
                     code = getattr(err, "code", None)
                     err_lower = str(err).lower()
                     err_summary = f"{type(err).__name__} code={code} {str(err)[:180]}"
-                    if code == 429 or "quota" in err_lower or "resource_exhausted" in err_lower:
+                    if is_gemini_auth_error(err):
+                        _log_ai_edit(
+                            f"gemini_auth_err model={active_model} code={code} err={err_summary}"
+                        )
+                        raise GeminiAPIError(
+                            "auth",
+                            f"Gemini API key rejected ({active_model}): {str(err)[:160]}",
+                        ) from err
+                    if is_gemini_quota_error(err):
+                        saw_quota_error = True
                         _log_ai_edit(
                             f"gemini_429 model={active_model} win={w_idx + 1}/{len(windows)} "
                             f"attempt={attempt} err={err_summary}"
@@ -857,11 +842,7 @@ def select_drops_gemini(
                             _sleep_cancellable(min(3.0, rate_limit_wait_sec), "ai_edit_gemini")
                         else:
                             break
-                    elif (
-                        code in {400, 404}
-                        or "not found" in err_lower
-                        or "no longer available" in err_lower
-                    ):
+                    elif is_gemini_model_unavailable_error(err):
                         _log_ai_edit(
                             f"gemini_model_unavailable model={active_model} code={code} err={err_summary}"
                         )
@@ -881,6 +862,8 @@ def select_drops_gemini(
             if progress_callback is not None:
                 progress_callback((w_idx + 1) / len(windows))
             continue
+
+        _log_ai_edit(f"gemini_ok model={succeeded_model} win={w_idx + 1}/{len(windows)}")
 
         try:
             drops, is_anomaly = _parse_window_drops((response.text or '{"drops": []}').strip(), win_blocks)
@@ -905,6 +888,11 @@ def select_drops_gemini(
 
         if w_idx + 1 < len(windows) and rate_limit_wait_sec > 0:
             _sleep_cancellable(min(1.0, rate_limit_wait_sec), "ai_edit_gemini")
+
+    if windows and windows_processed == 0 and windows_kept_failsafe > 0:
+        err_kind = "quota" if saw_quota_error else "models_failed"
+        _log_ai_edit(f"gemini_all_windows_failed kind={err_kind} err={last_error}")
+        raise GeminiAPIError(err_kind, last_error or "All Gemini windows failed.")
 
     return _finalize_selection(
         blocks=blocks,
@@ -968,6 +956,7 @@ def build_ai_edit_plan(
     """Build and persist dedicated *_ai_edit_plan.json compatible with NLE exporters.
     Never modifies rough_analysis_*.json cache.
     """
+    check_cancelled("ai_edit_plan")
     duration_sec = float((analysis_data.get("video_bilgisi") or {}).get("sure_sn") or 0.0)
     mode = "disable" if output_mode == "disable" else "cut"
     eff_merge_gap = (

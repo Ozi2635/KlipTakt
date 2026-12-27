@@ -149,9 +149,10 @@ def test_select_clips_ollama_fallback_uses_provider_and_logs_utc(tmp_path: Path)
     assert "parse_err=0 dur_rej=0 snap_rej=0" in log_line
 
 
-def test_select_clips_gemini_fallback_and_no_nonexistent_models(tmp_path: Path) -> None:
-    src = inspect.getsource(select_clips_gemini)
-    assert "gemini-3." not in src
+def test_select_clips_gemini_rotation_auth_and_all_failed_errors(tmp_path: Path) -> None:
+    import sys
+    import types as pytypes
+    from core.gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_FALLBACK_MODELS, GeminiAPIError
 
     tr = TranscriptResult(
         "g.mp4",
@@ -163,9 +164,216 @@ def test_select_clips_gemini_fallback_and_no_nonexistent_models(tmp_path: Path) 
         [TranscriptSegment(1, 0.0, 42.0, "Hello world!", [WordTimestamp("Hello", 0.0, 41.5)])],
     )
     tmp_log = tmp_path / "klipTakt.log"
-    reasons = []
+
+    # 1) Missing key raises GeminiAPIError immediately
     with mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log):
-        clips = select_clips_gemini(tr, api_key="", on_fallback=reasons.append)
-    assert reasons == ["missing_api_key"]
-    assert len(clips) >= 1
-    assert json.dumps(clips[0].__dict__)
+        with pytest.raises(GeminiAPIError) as exc_missing:
+            select_clips_gemini(tr, api_key="")
+    assert exc_missing.value.error_kind == "missing_key"
+
+    def _make_fake_genai(gen_fn):
+        class _FakeBaseModel:
+            pass
+
+        class _FakeHttpOptions:
+            def __init__(self, timeout=None):
+                self.timeout = timeout
+
+        class _FakeGenConfig:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class _FakeModels:
+            def generate_content(self, model, contents, config):
+                return gen_fn(model, contents, config)
+
+        class _FakeClient:
+            def __init__(self, api_key, http_options=None):
+                self.models = _FakeModels()
+
+        fp = pytypes.ModuleType("pydantic")
+        fp.BaseModel = _FakeBaseModel
+        fp.Field = lambda **kwargs: None
+        ft = pytypes.ModuleType("google.genai.types")
+        ft.HttpOptions = _FakeHttpOptions
+        ft.GenerateContentConfig = _FakeGenConfig
+        fg = pytypes.ModuleType("google.genai")
+        fg.Client = _FakeClient
+        fg.types = ft
+        froot = pytypes.ModuleType("google")
+        froot.genai = fg
+        return {"pydantic": fp, "google": froot, "google.genai": fg, "google.genai.types": ft}
+
+    # 2) 404 on first model rotates to next fallback and succeeds
+    calls_404: list[str] = []
+
+    class _NotFound(Exception):
+        code = 404
+
+    def _gen_404(model, contents, config):
+        calls_404.append(model)
+        if model == DEFAULT_GEMINI_MODEL:
+            raise _NotFound("model not found")
+        resp = mock.MagicMock()
+        resp.text = json.dumps(
+            [{"start": "00:00:00", "end": "00:00:42", "title": "T", "description": "#shorts", "reason": "R"}]
+        )
+        return resp
+
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch.dict(sys.modules, _make_fake_genai(_gen_404)),
+    ):
+        clips = select_clips_gemini(tr, api_key="key", model_name=DEFAULT_GEMINI_MODEL, retry_wait_sec=0.0)
+    assert len(clips) == 1
+    assert calls_404 == [DEFAULT_GEMINI_MODEL, GEMINI_FALLBACK_MODELS[1]]
+
+    # 3) 401 fails fast without trying other models
+    calls_401: list[str] = []
+
+    class _Unauth(Exception):
+        code = 401
+
+    def _gen_401(model, contents, config):
+        calls_401.append(model)
+        raise _Unauth("Invalid API key")
+
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch.dict(sys.modules, _make_fake_genai(_gen_401)),
+        pytest.raises(GeminiAPIError) as exc_401,
+    ):
+        select_clips_gemini(tr, api_key="bad", model_name=DEFAULT_GEMINI_MODEL, retry_wait_sec=0.0)
+    assert exc_401.value.error_kind == "auth"
+    assert calls_401 == [DEFAULT_GEMINI_MODEL]
+
+    # 4) All models 429 raises GeminiAPIError('quota')
+    class _Quota(Exception):
+        code = 429
+
+    def _gen_429(model, contents, config):
+        raise _Quota("429 quota exceeded")
+
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch.dict(sys.modules, _make_fake_genai(_gen_429)),
+        pytest.raises(GeminiAPIError) as exc_429,
+    ):
+        select_clips_gemini(tr, api_key="key", model_name=DEFAULT_GEMINI_MODEL, retry_wait_sec=0.0)
+    assert exc_429.value.error_kind == "quota"
+
+
+def test_custom_ollama_url_used_by_shorts_and_wizard(tmp_path: Path) -> None:
+    import socket
+    from core.pipeline import ShortsConfig, run_shorts_pipeline
+    from core.shorts_ai import check_ollama_status, normalize_ollama_url
+
+    custom_url = "http://192.168.1.50:11435/"
+    assert normalize_ollama_url(custom_url) == "http://192.168.1.50:11435"
+    assert normalize_ollama_url("") == "http://localhost:11434"
+
+    # 1) select_clips_ollama sends POST to custom_url/api/chat (not localhost:11434)
+    tr = TranscriptResult(
+        "o.mp4",
+        45.0,
+        "tr",
+        0.99,
+        "large-v3",
+        "cpu",
+        [TranscriptSegment(1, 0.0, 42.0, "Merhaba dunya bu guzel bir video.", [WordTimestamp("Merhaba", 0.0, 41.5)])],
+    )
+    requested_urls: list[str] = []
+
+    def _fake_urlopen(req, timeout=240):
+        requested_urls.append(req.full_url)
+        cm = mock.MagicMock()
+        if req.full_url.endswith("/api/chat"):
+            body = {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "clips": [
+                                {
+                                    "start": "00:00:00",
+                                    "end": "00:00:42",
+                                    "title": "Baslik",
+                                    "description": "#shorts",
+                                    "reason": "Iyi",
+                                }
+                            ]
+                        }
+                    )
+                }
+            }
+        else:
+            body = {"models": [{"name": "qwen2.5:7b"}]}
+        cm.read.return_value = json.dumps(body).encode("utf-8")
+        cm.__enter__.return_value = cm
+        cm.__exit__.return_value = False
+        return cm
+
+    tmp_log = tmp_path / "klipTakt.log"
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+    ):
+        clips = select_clips_ollama(tr, model_name="qwen2.5:7b", base_url=custom_url)
+    assert len(clips) == 1
+    assert requested_urls == ["http://192.168.1.50:11435/api/chat"]
+
+    # 2) check_ollama_status (used by ShortsWizardDialog) probes (192.168.1.50, 11435) and /api/tags
+    tcp_targets: list[tuple[str, int]] = []
+    requested_urls.clear()
+
+    def _fake_conn(addr, timeout=0.35):
+        tcp_targets.append(addr)
+        cm = mock.MagicMock()
+        cm.__enter__.return_value = cm
+        cm.__exit__.return_value = False
+        return cm
+
+    with (
+        mock.patch.object(socket, "create_connection", side_effect=_fake_conn),
+        mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+    ):
+        status = check_ollama_status(base_url=custom_url)
+
+    assert tcp_targets == [("192.168.1.50", 11435)]
+    assert requested_urls == ["http://192.168.1.50:11435/api/tags"]
+    assert status["server_running"] is True
+    assert status["models"] == ["qwen2.5:7b"]
+
+    # 3) run_shorts_pipeline forwards ShortsConfig.ollama_url to select_clips_ollama
+    fake_probe = {
+        "video": {"sure_sn": 45.0, "genislik": 1920, "yukseklik": 1080},
+        "ses_akislari": [{"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000}],
+    }
+    fake_tracks = {
+        "mikrofon_indeks": 0,
+        "mikrofon_kanal_no": 1,
+        "oyun_indeks": 0,
+        "oyun_kanal_no": 1,
+        "ikincil_konusma_indeks": None,
+        "ikincil_konusma_kanal_no": None,
+        "miks_indeks": None,
+        "miks_kanal_no": None,
+        "kanallar": fake_probe["ses_akislari"],
+    }
+    cfg = ShortsConfig(
+        output_dir=tmp_path / "out",
+        shorts_engine="ollama",
+        shorts_style="story",
+        shorts_output_mode="mp4_only",
+        ollama_url=custom_url,
+    )
+    with (
+        mock.patch("core.pipeline.probe_media", return_value=fake_probe),
+        mock.patch("core.pipeline.detect_audio_tracks", return_value=fake_tracks),
+        mock.patch("core.pipeline.build_transcript_cache_path", return_value=tmp_path / "missing.json"),
+        mock.patch("core.pipeline.extract_16k_mono_wav"),
+        mock.patch("core.pipeline.transcribe_in_subprocess", return_value=tr),
+        mock.patch("core.pipeline.select_clips_ollama", return_value=[]) as mock_sel,
+    ):
+        run_shorts_pipeline(tmp_path / "v.mp4", cfg)
+
+    assert mock_sel.call_args.kwargs["base_url"] == custom_url

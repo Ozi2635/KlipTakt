@@ -11,21 +11,20 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from core.gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_MODEL_CHOICES
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-APP_VERSION = "v1.3.0-alpha"
+APP_VERSION = "v1.3.0"
+APP_ICON_PATH = PROJECT_ROOT / "assets" / "kliptakt.ico"
 LOCALES_DIR = PROJECT_ROOT / "locales"
 SETTINGS_FILE = PROJECT_ROOT / "user_settings.json"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 
 SUPPORTED_UI_LANGS = ("tr", "en", "de", "ru", "zh")
+VALID_EDITOR_FORMATS: tuple[str, ...] = ("davinci", "premiere", "both")
+VALID_MONTAGE_GAME_PROFILES: tuple[str, ...] = ("generic", "war_thunder")
 WHISPER_MODEL_CHOICES: tuple[str, ...] = ("large-v3", "medium", "small", "base")
-DEFAULT_GEMINI_UI_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-)
+DEFAULT_GEMINI_UI_MODELS: tuple[str, ...] = GEMINI_MODEL_CHOICES
 DEFAULT_OLLAMA_UI_MODELS: tuple[str, ...] = (
     "qwen2.5:7b",
     "gemma3:4b",
@@ -35,6 +34,78 @@ DEFAULT_OLLAMA_UI_MODELS: tuple[str, ...] = (
 )
 
 _NON_TEXT_MODEL_TOKENS = ("image", "embedding", "aqa", "tts", "veo", "imagen", "audio")
+
+
+def normalize_editor_format(code: str | None) -> str:
+    """Normalize NLE export format to one of ('davinci', 'premiere', 'both')."""
+    clean = str(code or "").strip().lower()
+    return clean if clean in VALID_EDITOR_FORMATS else "davinci"
+
+
+def normalize_montage_game_profile(code: str | None) -> str:
+    """Normalize Shorts Action Montage game profile to ('generic', 'war_thunder')."""
+    clean = str(code or "").strip().lower()
+    return clean if clean in VALID_MONTAGE_GAME_PROFILES else "generic"
+
+
+def resolve_shorts_middle_card_mode(shorts_style: str | None) -> str:
+    """Return 'game_profile' when Shorts mode is 'montage', otherwise 'framing'."""
+    return "game_profile" if str(shorts_style or "").strip().lower() == "montage" else "framing"
+
+
+def resolve_ai_status_badge(
+    shorts_wizard_completed: bool,
+    shorts_engine: str,
+    ollama_model: str,
+    gemini_model: str,
+    has_gemini_key: bool,
+) -> tuple[str, str, dict[str, str], str, dict[str, str]]:
+    """Return (status_prop, label_key, label_kwargs, tooltip_key, tooltip_kwargs) for top-right AI badge."""
+    if shorts_wizard_completed and shorts_engine == "ollama":
+        return (
+            "ollama",
+            "ai_badge_ollama",
+            {"model": ollama_model or "qwen2.5:7b"},
+            "ai_badge_tooltip",
+            {},
+        )
+    if shorts_wizard_completed and shorts_engine == "gemini":
+        if has_gemini_key:
+            return (
+                "gemini",
+                "ai_badge_gemini_connected",
+                {},
+                "ai_badge_gemini_tooltip",
+                {"model": gemini_model or DEFAULT_GEMINI_MODEL},
+            )
+        return (
+            "warn",
+            "ai_badge_gemini_no_key",
+            {},
+            "ai_badge_gemini_no_key_tooltip",
+            {},
+        )
+    return ("off", "ai_badge_off", {}, "ai_badge_tooltip", {})
+
+
+def resolve_ai_action_guard_state(
+    has_video: bool,
+    mic_track_no: int | None,
+    game_track_no: int | None,
+) -> tuple[str, str, str]:
+    """Return (active_code, status_locale_key, desc_locale_key) for the AI Edit action guard card.
+    Separate game audio track -> ('auto', 'ai_action_auto_active', 'ai_action_desc_audio_active').
+    No media or single-track video -> ('off', 'ai_action_off', 'ai_action_soon_desc').
+    """
+    has_separate_game = (
+        bool(has_video)
+        and mic_track_no is not None
+        and game_track_no is not None
+        and int(mic_track_no) != int(game_track_no)
+    )
+    if has_separate_game:
+        return ("auto", "ai_action_auto_active", "ai_action_desc_audio_active")
+    return ("off", "ai_action_off", "ai_action_soon_desc")
 
 
 def fetch_gemini_text_models(api_key: str, timeout_ms: int = 12_000) -> list[str]:
@@ -156,6 +227,13 @@ class I18n:
             "txt_source_range": self.t("txt_source_range"),
         }
 
+    def gemini_error_labels(self) -> dict[str, str]:
+        return {
+            "error_gemini_auth": self.t("error_gemini_auth"),
+            "error_gemini_quota": self.t("error_gemini_quota"),
+            "error_gemini_all_failed": self.t("error_gemini_all_failed"),
+        }
+
 
 @dataclass
 class UserSettings:
@@ -185,7 +263,7 @@ class UserSettings:
     ollama_url: str = "http://127.0.0.1:11434"
     whisper_model: str = "large-v3"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.5-flash"
+    gemini_model: str = DEFAULT_GEMINI_MODEL
     initial_prompt: str = ""
     subtitle_margin_v: int = 520
     # AI Edit settings
@@ -332,14 +410,25 @@ QPushButton#AiStatusPill[status="ollama"]:hover {
 }
 
 QPushButton#AiStatusPill[status="gemini"] {
-    background-color: rgba(14, 165, 233, 0.14);
-    color: #38BDF8;
-    border: 1px solid rgba(56, 189, 248, 0.40);
+    background-color: rgba(16, 185, 129, 0.14);
+    color: #34D399;
+    border: 1px solid rgba(52, 211, 153, 0.40);
 }
 
 QPushButton#AiStatusPill[status="gemini"]:hover {
-    background-color: rgba(14, 165, 233, 0.24);
-    border-color: #38BDF8;
+    background-color: rgba(16, 185, 129, 0.24);
+    border-color: #34D399;
+}
+
+QPushButton#AiStatusPill[status="warn"] {
+    background-color: rgba(245, 158, 11, 0.14);
+    color: #FBBF24;
+    border: 1px solid rgba(251, 191, 36, 0.40);
+}
+
+QPushButton#AiStatusPill[status="warn"]:hover {
+    background-color: rgba(245, 158, 11, 0.24);
+    border-color: #FBBF24;
 }
 
 QPushButton#AiStatusPill[status="off"] {
@@ -463,6 +552,12 @@ QPushButton#SegBtn:disabled {
     color: #475569;
     border-color: transparent;
     background: transparent;
+}
+
+QPushButton#SegBtn[active="true"]:disabled {
+    background-color: rgba(14, 165, 233, 0.14);
+    color: #7DD3FC;
+    border: 1px solid rgba(34, 211, 238, 0.42);
 }
 
 QLabel#SoonBadge {

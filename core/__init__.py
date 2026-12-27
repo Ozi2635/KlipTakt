@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -14,6 +15,42 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 
 SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def get_unique_path(path: Path) -> Path:
+    """Return `path` if it does not exist; otherwise append _2, _3, ... before extension."""
+    target = Path(path)
+    if not target.exists():
+        return target
+    is_dir = target.is_dir()
+    counter = 2
+    while True:
+        if is_dir:
+            candidate = target.with_name(f"{target.name}_{counter}")
+        else:
+            candidate = target.with_name(f"{target.stem}_{counter}{target.suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def build_plan_cache_path(
+    video_path: Path,
+    plan_kind: str,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Build a collision-safe .cache plan path including a short file fingerprint."""
+    target_dir = Path(cache_dir) if cache_dir is not None else CACHE_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    resolved = video_path.resolve()
+    try:
+        stat = resolved.stat()
+        raw_key = f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}"
+    except OSError:
+        raw_key = str(resolved)
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:10]
+    clean_kind = str(plan_kind or "rough").strip().lower()
+    return target_dir / f"{video_path.stem}_{digest}_{clean_kind}_plan.json"
 
 
 def ensure_ffmpeg_in_path() -> tuple[str, str]:

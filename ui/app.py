@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGraphicsDropShadowEffect,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -48,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from core import CACHE_DIR, SUPPORTED_VIDEO_EXTENSIONS
 from core.cancellation import OperationCancelled, ProcessController
+from core.gemini_models import GeminiAPIError
 from core.logging_utils import DIAG_LOG_PATH, append_crash_log
 from core.audio_analyzer import (
     detect_audio_tracks,
@@ -63,7 +65,18 @@ from core.pipeline import (
     run_shorts_pipeline,
 )
 from core.transcriber import format_hh_mm_ss
-from ui import APP_VERSION, DARK_GLASS_QSS, I18n, UserSettings
+from ui import (
+    APP_ICON_PATH,
+    APP_VERSION,
+    DARK_GLASS_QSS,
+    I18n,
+    UserSettings,
+    normalize_editor_format,
+    normalize_montage_game_profile,
+    resolve_ai_action_guard_state,
+    resolve_ai_status_badge,
+    resolve_shorts_middle_card_mode,
+)
 from ui.settings_dialog import SettingsDialog
 from ui.shorts_wizard import ShortsWizardDialog
 
@@ -125,6 +138,7 @@ class ProcessingWorker(QThread):
         game_track: int | None = None,
         secondary_speech_track: int | None = None,
         edit_note: str = "",
+        gemini_error_labels: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.mode = mode
@@ -135,6 +149,7 @@ class ProcessingWorker(QThread):
         self.game_track = game_track
         self.secondary_speech_track = secondary_speech_track
         self.edit_note = edit_note
+        self.gemini_error_labels = gemini_error_labels or {}
         self.controller = ProcessController()
 
     def request_cancel(self) -> None:
@@ -148,7 +163,7 @@ class ProcessingWorker(QThread):
                     output_dir=self.settings.resolved_output_dir(),
                     speech_lang=self.settings.speech_lang,
                     hardware=self.settings.hardware,
-                    editor_format=self.settings.editor_format,
+                    editor_format=normalize_editor_format(self.settings.editor_format),
                     cut_profile=self.settings.cut_profile,
                     use_custom_cut=self.settings.use_custom_cut,
                     custom_pad_start=self.settings.custom_pad_start,
@@ -178,10 +193,13 @@ class ProcessingWorker(QThread):
                     hardware=self.settings.hardware,
                     shorts_engine=self.settings.shorts_engine,
                     shorts_style=self.settings.shorts_style,
-                    montage_game_profile=self.settings.montage_game_profile,
+                    montage_game_profile=normalize_montage_game_profile(
+                        self.settings.montage_game_profile
+                    ),
                     framing_mode=self.settings.framing_mode,
                     shorts_output_mode=self.settings.shorts_output_mode,
                     ollama_model=self.settings.ollama_model,
+                    ollama_url=self.settings.ollama_url,
                     gemini_api_key=self.settings.resolved_gemini_key(),
                     gemini_model=self.settings.gemini_model,
                     initial_prompt=self.settings.initial_prompt,
@@ -189,6 +207,7 @@ class ProcessingWorker(QThread):
                     txt_labels=self.txt_labels,
                     mic_track=self.mic_track,
                     game_track=self.game_track,
+                    secondary_speech_track=self.secondary_speech_track,
                     model_name=self.settings.whisper_model,
                 )
                 result = run_shorts_pipeline(
@@ -208,7 +227,7 @@ class ProcessingWorker(QThread):
                     ollama_model=self.settings.ollama_model,
                     gemini_api_key=self.settings.resolved_gemini_key(),
                     gemini_model=self.settings.gemini_model,
-                    export_format=self.settings.editor_format,
+                    export_format=normalize_editor_format(self.settings.editor_format),
                     speech_lang=self.settings.speech_lang,
                     hardware=self.settings.hardware,
                     initial_prompt=self.settings.initial_prompt,
@@ -231,6 +250,15 @@ class ProcessingWorker(QThread):
             self.controller.cleanup_artifacts()
             self.controller.log_cancelled(exc.stage)
             self.cancelled.emit(exc.stage)
+        except GeminiAPIError as exc:
+            if self.controller.is_cancelled:
+                self.controller.cleanup_artifacts()
+                self.controller.log_cancelled()
+                self.cancelled.emit(self.controller.cancelled_stage)
+            else:
+                tpl = self.gemini_error_labels.get(exc.locale_key)
+                msg = tpl.format(detail=exc.detail) if tpl else str(exc)
+                self.failed.emit(msg)
         except Exception as exc:
             if self.controller.is_cancelled:
                 self.controller.cleanup_artifacts()
@@ -260,6 +288,8 @@ class TrackPickerDialog(QDialog):
         self.selected_secondary = current_secondary_no
 
         self.setWindowTitle(self.i18n.t("track_picker_title"))
+        if APP_ICON_PATH.is_file():
+            self.setWindowIcon(QIcon(str(APP_ICON_PATH)))
         self.setMinimumWidth(420)
         self.setModal(True)
 
@@ -425,6 +455,8 @@ class KlipTaktWindow(QMainWindow):
         self._is_cancelling: bool = False
 
         self.setWindowTitle(self.i18n.t("app_title"))
+        if APP_ICON_PATH.is_file():
+            self.setWindowIcon(QIcon(str(APP_ICON_PATH)))
         self.setMinimumSize(820, 560)
         self.resize(920, 660)
 
@@ -551,14 +583,14 @@ class KlipTaktWindow(QMainWindow):
 
         mid_outer = QWidget()
         outer_lay = QHBoxLayout(mid_outer)
-        outer_lay.setContentsMargins(0, 6, 0, 6)
+        outer_lay.setContentsMargins(4, 10, 4, 10)
         outer_lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         self.mid_inner = QWidget()
         self.mid_inner.setMaximumWidth(1120)
         self.mid_inner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         mid_lay = QVBoxLayout(self.mid_inner)
-        mid_lay.setContentsMargins(0, 2, 0, 2)
+        mid_lay.setContentsMargins(2, 6, 2, 6)
         mid_lay.setSpacing(14)
 
         # --- Card 1: Media & Audio Channels ---
@@ -719,7 +751,7 @@ class KlipTaktWindow(QMainWindow):
         bre_lay.addWidget(self.lbl_rough_editor_title)
         r_ed_grp, self.btns_rough_editor = self._make_seg_group(
             ("davinci", "premiere", "both"),
-            lambda c: lambda: self._set_rough_editor(c),
+            lambda c: lambda: self._set_editor_format(c),
         )
         bre_lay.addWidget(r_ed_grp)
         self.lbl_rough_editor_desc = QLabel()
@@ -738,8 +770,12 @@ class KlipTaktWindow(QMainWindow):
         ap_lay.setContentsMargins(0, 0, 0, 0)
         ap_lay.setSpacing(12)
 
-        ai_grid = QHBoxLayout()
-        ai_grid.setSpacing(10)
+        ai_grid = QGridLayout()
+        ai_grid.setContentsMargins(0, 0, 0, 0)
+        ai_grid.setHorizontalSpacing(10)
+        ai_grid.setVerticalSpacing(10)
+        ai_grid.setColumnStretch(0, 1)
+        ai_grid.setColumnStretch(1, 1)
 
         box_ai_agg = QFrame()
         box_ai_agg.setObjectName("MiniParamBox")
@@ -759,7 +795,7 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_ai_agg_desc.setWordWrap(True)
         baa_lay.addWidget(self.lbl_ai_agg_desc)
         baa_lay.addStretch(1)
-        ai_grid.addWidget(box_ai_agg, 1)
+        ai_grid.addWidget(box_ai_agg, 0, 0)
 
         box_ai_mode = QFrame()
         box_ai_mode.setObjectName("MiniParamBox")
@@ -779,7 +815,27 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_ai_mode_desc.setWordWrap(True)
         bam_lay.addWidget(self.lbl_ai_mode_desc)
         bam_lay.addStretch(1)
-        ai_grid.addWidget(box_ai_mode, 1)
+        ai_grid.addWidget(box_ai_mode, 0, 1)
+
+        box_ai_ed = QFrame()
+        box_ai_ed.setObjectName("MiniParamBox")
+        bae_lay = QVBoxLayout(box_ai_ed)
+        bae_lay.setContentsMargins(14, 12, 14, 12)
+        bae_lay.setSpacing(8)
+        self.lbl_ai_editor_title = QLabel()
+        self.lbl_ai_editor_title.setObjectName("ParamTitle")
+        bae_lay.addWidget(self.lbl_ai_editor_title)
+        ai_ed_grp, self.btns_ai_editor = self._make_seg_group(
+            ("davinci", "premiere", "both"),
+            lambda c: lambda: self._set_editor_format(c),
+        )
+        bae_lay.addWidget(ai_ed_grp)
+        self.lbl_ai_editor_desc = QLabel()
+        self.lbl_ai_editor_desc.setObjectName("ParamDesc")
+        self.lbl_ai_editor_desc.setWordWrap(True)
+        bae_lay.addWidget(self.lbl_ai_editor_desc)
+        bae_lay.addStretch(1)
+        ai_grid.addWidget(box_ai_ed, 1, 0)
 
         # Disabled placeholder card for Game & Action Protection ("Soon")
         self.box_ai_action_placeholder = QFrame()
@@ -810,7 +866,7 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_ai_action_desc.setWordWrap(True)
         baap_lay.addWidget(self.lbl_ai_action_desc)
         baap_lay.addStretch(1)
-        ai_grid.addWidget(self.box_ai_action_placeholder, 1)
+        ai_grid.addWidget(self.box_ai_action_placeholder, 1, 1)
         ap_lay.addLayout(ai_grid)
 
         # Full-width AI Edit Note
@@ -867,8 +923,18 @@ class KlipTaktWindow(QMainWindow):
 
         box_s_frame = QFrame()
         box_s_frame.setObjectName("MiniParamBox")
-        bsf_lay = QVBoxLayout(box_s_frame)
-        bsf_lay.setContentsMargins(14, 12, 14, 12)
+        bsf_outer = QVBoxLayout(box_s_frame)
+        bsf_outer.setContentsMargins(14, 12, 14, 12)
+        bsf_outer.setSpacing(0)
+
+        self.shorts_mid_stack = QStackedWidget()
+        self.shorts_mid_stack.setStyleSheet("background: transparent;")
+
+        # Middle Card Page 0: Smart Framing (Story mode)
+        self.shorts_framing_page = QWidget()
+        self.shorts_framing_page.setStyleSheet("background: transparent;")
+        bsf_lay = QVBoxLayout(self.shorts_framing_page)
+        bsf_lay.setContentsMargins(0, 0, 0, 0)
         bsf_lay.setSpacing(8)
         self.lbl_shorts_framing_title = QLabel()
         self.lbl_shorts_framing_title.setObjectName("ParamTitle")
@@ -883,6 +949,30 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_shorts_framing_desc.setWordWrap(True)
         bsf_lay.addWidget(self.lbl_shorts_framing_desc)
         bsf_lay.addStretch(1)
+        self.shorts_mid_stack.addWidget(self.shorts_framing_page)
+
+        # Middle Card Page 1: Montage Game Profile (Montage mode)
+        self.shorts_game_profile_page = QWidget()
+        self.shorts_game_profile_page.setStyleSheet("background: transparent;")
+        bsg_lay = QVBoxLayout(self.shorts_game_profile_page)
+        bsg_lay.setContentsMargins(0, 0, 0, 0)
+        bsg_lay.setSpacing(8)
+        self.lbl_shorts_game_profile_title = QLabel()
+        self.lbl_shorts_game_profile_title.setObjectName("ParamTitle")
+        bsg_lay.addWidget(self.lbl_shorts_game_profile_title)
+        s_prof_grp, self.btns_shorts_game_profile = self._make_seg_group(
+            ("generic", "war_thunder"),
+            lambda c: lambda: self._set_montage_game_profile(c),
+        )
+        bsg_lay.addWidget(s_prof_grp)
+        self.lbl_shorts_game_profile_desc = QLabel()
+        self.lbl_shorts_game_profile_desc.setObjectName("ParamDesc")
+        self.lbl_shorts_game_profile_desc.setWordWrap(True)
+        bsg_lay.addWidget(self.lbl_shorts_game_profile_desc)
+        bsg_lay.addStretch(1)
+        self.shorts_mid_stack.addWidget(self.shorts_game_profile_page)
+
+        bsf_outer.addWidget(self.shorts_mid_stack)
         sp_lay.addWidget(box_s_frame, 1)
 
         box_s_out = QFrame()
@@ -1040,11 +1130,14 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_ai_mode_title.setText(self.i18n.t("ai_param_mode_title"))
         self.btns_ai_output_mode["cut"].setText(self.i18n.t("ai_edit_mode_cut"))
         self.btns_ai_output_mode["disable"].setText(self.i18n.t("ai_edit_mode_disable"))
+        self.lbl_ai_editor_title.setText(self.i18n.t("rough_param_editor_title"))
+        self.btns_ai_editor["davinci"].setText("DaVinci")
+        self.btns_ai_editor["premiere"].setText("Premiere")
+        self.btns_ai_editor["both"].setText(self.i18n.t("rough_editor_short_both"))
         self.lbl_ai_action_title.setText(self.i18n.t("ai_param_action_title"))
         self.lbl_ai_action_soon.setText(self.i18n.t("badge_soon"))
         self.btns_ai_action_placeholder["off"].setText(self.i18n.t("ai_action_off"))
-        self.btns_ai_action_placeholder["auto"].setText(self.i18n.t("ai_action_auto"))
-        self.lbl_ai_action_desc.setText(self.i18n.t("ai_action_soon_desc"))
+        self.btns_ai_action_placeholder["auto"].setText(self.i18n.t("ai_action_auto_active"))
         self.lbl_ai_note_title.setText(self.i18n.t("ai_note_title"))
         self.edit_ai_note.setPlaceholderText(self.i18n.t("ai_edit_note_placeholder"))
         self.lbl_ai_note_hint.setText(self.i18n.t("ai_note_hint"))
@@ -1059,6 +1152,15 @@ class KlipTaktWindow(QMainWindow):
         self.btns_shorts_framing["podcast"].setText(self.i18n.t("shorts_framing_short_podcast"))
         self.btns_shorts_framing["split_facecam"].setText(
             self.i18n.t("shorts_framing_short_split_facecam")
+        )
+        self.lbl_shorts_game_profile_title.setText(
+            self.i18n.t("shorts_param_game_profile_title")
+        )
+        self.btns_shorts_game_profile["generic"].setText(
+            self.i18n.t("game_profile_short_generic")
+        )
+        self.btns_shorts_game_profile["war_thunder"].setText(
+            self.i18n.t("game_profile_short_war_thunder")
         )
         self.lbl_shorts_output_title.setText(self.i18n.t("shorts_param_output_title"))
         self.combo_shorts_output.blockSignals(True)
@@ -1134,21 +1236,17 @@ class KlipTaktWindow(QMainWindow):
         self.btn_lang_badge.setText(self.i18n.t("lang_badge_fmt", lang=code_txt))
 
     def _refresh_ai_status_badge(self) -> None:
-        if self.settings.shorts_wizard_completed and self.settings.shorts_engine == "ollama":
-            status = "ollama"
-            label = self.i18n.t("ai_badge_ollama", model=self.settings.ollama_model)
-        elif (
-            self.settings.shorts_wizard_completed
-            and self.settings.shorts_engine == "gemini"
-            and self.settings.resolved_gemini_key()
-        ):
-            status = "gemini"
-            label = self.i18n.t("ai_badge_gemini", model=self.settings.gemini_model)
-        else:
-            status = "off"
-            label = self.i18n.t("ai_badge_off")
+        status, label_key, label_kwargs, tip_key, tip_kwargs = resolve_ai_status_badge(
+            shorts_wizard_completed=self.settings.shorts_wizard_completed,
+            shorts_engine=self.settings.shorts_engine,
+            ollama_model=self.settings.ollama_model,
+            gemini_model=self.settings.gemini_model,
+            has_gemini_key=bool(self.settings.resolved_gemini_key()),
+        )
+        label = self.i18n.t(label_key, **label_kwargs)
         self.btn_ai_status.setProperty("status", status)
         self.btn_ai_status.setText(f"●  {label}")
+        self.btn_ai_status.setToolTip(self.i18n.t(tip_key, **tip_kwargs))
         self.btn_ai_status.style().unpolish(self.btn_ai_status)
         self.btn_ai_status.style().polish(self.btn_ai_status)
 
@@ -1171,13 +1269,11 @@ class KlipTaktWindow(QMainWindow):
         self._set_seg_active(self.btns_rough_profile, r_prof)
         self.lbl_rough_profile_desc.setText(self.i18n.t(f"rough_profile_desc_{r_prof}"))
 
-        r_ed = (
-            self.settings.editor_format
-            if self.settings.editor_format in ("davinci", "premiere", "both")
-            else "davinci"
-        )
+        r_ed = normalize_editor_format(self.settings.editor_format)
         self._set_seg_active(self.btns_rough_editor, r_ed)
         self.lbl_rough_editor_desc.setText(self.i18n.t(f"rough_editor_desc_{r_ed}"))
+        self._set_seg_active(self.btns_ai_editor, r_ed)
+        self.lbl_ai_editor_desc.setText(self.i18n.t(f"rough_editor_desc_{r_ed}"))
 
         # AI Edit
         agg = (
@@ -1195,12 +1291,21 @@ class KlipTaktWindow(QMainWindow):
         )
         self._set_seg_active(self.btns_ai_output_mode, out_m)
         self.lbl_ai_mode_desc.setText(self.i18n.t(f"ai_mode_desc_{out_m}"))
-        self._set_seg_active(self.btns_ai_action_placeholder, "off")
+        act_code, _act_status_key, act_desc_key = resolve_ai_action_guard_state(
+            has_video=self.current_video is not None,
+            mic_track_no=self.mic_track_no,
+            game_track_no=self.game_track_no,
+        )
+        self._set_seg_active(self.btns_ai_action_placeholder, act_code)
+        self.lbl_ai_action_desc.setText(self.i18n.t(act_desc_key))
 
         # Shorts
         s_style = "montage" if self.settings.shorts_style == "montage" else "story"
         self._set_seg_active(self.btns_shorts_style, s_style)
         self.lbl_shorts_style_desc.setText(self.i18n.t(f"shorts_style_desc_{s_style}"))
+
+        mid_mode = resolve_shorts_middle_card_mode(s_style)
+        self.shorts_mid_stack.setCurrentIndex(1 if mid_mode == "game_profile" else 0)
 
         s_frame = (
             self.settings.framing_mode
@@ -1209,6 +1314,12 @@ class KlipTaktWindow(QMainWindow):
         )
         self._set_seg_active(self.btns_shorts_framing, s_frame)
         self.lbl_shorts_framing_desc.setText(self.i18n.t(f"shorts_framing_desc_{s_frame}"))
+
+        g_prof = normalize_montage_game_profile(self.settings.montage_game_profile)
+        self._set_seg_active(self.btns_shorts_game_profile, g_prof)
+        self.lbl_shorts_game_profile_desc.setText(
+            self.i18n.t(f"shorts_game_profile_desc_{g_prof}")
+        )
 
         s_out = (
             self.settings.shorts_output_mode
@@ -1416,10 +1527,12 @@ class KlipTaktWindow(QMainWindow):
 
         self.btn_track_summary.setEnabled(len(self.current_tracks) >= 1)
         self._refresh_track_pill_text()
+        self._refresh_all_param_cards()
 
     def _on_inspect_failed(self, err: str) -> None:
         self.lbl_audio_strip_value.setText(self.i18n.t("audio_strip_single"))
         self.btn_track_summary.setEnabled(False)
+        self._refresh_all_param_cards()
 
     def _refresh_track_pill_text(self) -> None:
         if self.current_video is None:
@@ -1464,6 +1577,7 @@ class KlipTaktWindow(QMainWindow):
             self.mic_track_no = dlg.selected_mic
             self.secondary_speech_track_no = dlg.selected_secondary
             self._refresh_track_pill_text()
+            self._refresh_all_param_cards()
             if self.bottom_stack.currentIndex() == 2:
                 self.bottom_stack.setCurrentIndex(0)
 
@@ -1480,18 +1594,22 @@ class KlipTaktWindow(QMainWindow):
         if self.bottom_stack.currentIndex() == 2:
             self.bottom_stack.setCurrentIndex(0)
 
-    def _set_rough_editor(self, code: str) -> None:
+    def _set_editor_format(self, code: str) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
             return
         if code not in ("davinci", "premiere", "both"):
             return
-        if code != self.settings.editor_format:
-            self.settings.editor_format = code
+        normalized = normalize_editor_format(code)
+        if normalized != normalize_editor_format(self.settings.editor_format):
+            self.settings.editor_format = normalized
             self.settings.save()
         self._refresh_all_param_cards()
         self._refresh_bottom_info_line()
         if self.bottom_stack.currentIndex() == 2:
             self.bottom_stack.setCurrentIndex(0)
+
+    def _set_rough_editor(self, code: str) -> None:
+        self._set_editor_format(code)
 
     def _set_shorts_style(self, code: str) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
@@ -1515,6 +1633,20 @@ class KlipTaktWindow(QMainWindow):
             self.settings.framing_mode = code
             self.settings.save()
         self._refresh_all_param_cards()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
+
+    def _set_montage_game_profile(self, code: str) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        if code not in ("generic", "war_thunder"):
+            return
+        normalized = normalize_montage_game_profile(code)
+        if normalized != normalize_montage_game_profile(self.settings.montage_game_profile):
+            self.settings.montage_game_profile = normalized
+            self.settings.save()
+        self._refresh_all_param_cards()
+        self._refresh_bottom_info_line()
         if self.bottom_stack.currentIndex() == 2:
             self.bottom_stack.setCurrentIndex(0)
 
@@ -1576,6 +1708,7 @@ class KlipTaktWindow(QMainWindow):
         self.drop_zone.set_has_file(False)
         self.center_stack.setCurrentIndex(0)
         self.bottom_stack.setCurrentIndex(0)
+        self._refresh_all_param_cards()
 
     # ------------------------------------------------------------------
     # Settings & Execution
@@ -1626,6 +1759,7 @@ class KlipTaktWindow(QMainWindow):
             game_track=self.game_track_no,
             secondary_speech_track=self.secondary_speech_track_no,
             edit_note=self.edit_ai_note.text().strip() if self.active_mode == "ai_edit" else "",
+            gemini_error_labels=self.i18n.gemini_error_labels(),
         )
         self._proc_worker.progress.connect(self._on_worker_progress)
         self._proc_worker.completed.connect(self._on_worker_completed)
@@ -1797,8 +1931,20 @@ def _install_exception_hooks(app: QApplication, i18n: I18n) -> None:
 
 
 def main() -> int:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "Ozi2635.KlipTakt.Desktop.1.3"
+            )
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setApplicationName("KlipTakt")
+    if APP_ICON_PATH.is_file():
+        app.setWindowIcon(QIcon(str(APP_ICON_PATH)))
     app.setStyleSheet(DARK_GLASS_QSS)
     win = KlipTaktWindow()
     _install_exception_hooks(app, win.i18n)

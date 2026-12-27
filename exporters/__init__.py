@@ -131,6 +131,10 @@ def detect_auxiliary_audio_tracks(
     plan_mic_no = plan_audio_info.get("mikrofon_kanal_no")
     plan_game_no = plan_audio_info.get("oyun_kanal_no")
     plan_sec_no = plan_audio_info.get("ikincil_konusma_kanal_no")
+    if plan_sec_no is not None and int(plan_sec_no) in {
+        int(n) for n in (plan_mic_no, plan_game_no) if n is not None
+    }:
+        plan_sec_no = None
     assigned_nos = {int(n) for n in (plan_mic_no, plan_game_no, plan_sec_no) if n is not None}
 
     auto_mix_no: int | None = None

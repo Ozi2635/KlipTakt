@@ -21,10 +21,28 @@ import urllib.request
 
 from core import SUBPROCESS_FLAGS
 from core.cancellation import OperationCancelled, check_cancelled
+from core.gemini_models import (
+    DEFAULT_GEMINI_MODEL,
+    GeminiAPIError,
+    build_gemini_candidate_models,
+    is_gemini_auth_error,
+    is_gemini_model_unavailable_error,
+    is_gemini_quota_error,
+)
 from core.logging_utils import DIAG_LOG_PATH, append_diag_log
 from core.transcriber import TranscriptResult, WordTimestamp, format_hh_mm_ss
 
 OLLAMA_BASE_URL = "http://localhost:11434"
+
+
+def normalize_ollama_url(base_url: str | None) -> str:
+    """Normalize custom Ollama base URL (strip whitespace/trailing slash, default to localhost:11434)."""
+    clean = str(base_url or "").strip().rstrip("/")
+    if not clean:
+        return OLLAMA_BASE_URL
+    if "://" not in clean:
+        clean = f"http://{clean}"
+    return clean
 _REAL_SENT_END_PUNCT = (".", "?", "!", "。", "？", "！")
 _SENT_END_PUNCT = _REAL_SENT_END_PUNCT + ("…",)
 _DEPENDENT_START_WORDS = {
@@ -528,8 +546,9 @@ def select_clips_ollama(
             "options": {"temperature": 0.25, "num_ctx": 8192},
         }
 
+        eff_base_url = normalize_ollama_url(base_url)
         req = urllib.request.Request(
-            f"{base_url.rstrip('/')}/api/chat",
+            f"{eff_base_url}/api/chat",
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -613,16 +632,18 @@ def select_clips_ollama(
 def select_clips_gemini(
     transcript: TranscriptResult,
     api_key: str,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = DEFAULT_GEMINI_MODEL,
     min_duration: int = 35,
     max_duration: int = 50,
     progress_callback: Callable[[float], None] | None = None,
     action_energy: dict[str, Any] | None = None,
     action_energy_provider: Callable[[], dict[str, Any] | None] | None = None,
     on_fallback: Callable[[str], None] | None = None,
+    retry_wait_sec: float = 2.5,
 ) -> list[SelectedShortClip]:
-    """Select strong 35-50s Shorts clips using google-genai with automatic fallback models.
-    Automatically falls back to select_clips_fast_no_ai on API/JSON/timeout error or 0 valid clips.
+    """Select strong 35-50s Shorts clips using google-genai with unified fallback model rotation.
+    Raises GeminiAPIError immediately on 401/403 auth errors or when all fallback models fail;
+    falls back to select_clips_fast_no_ai only when Gemini succeeds with 0 valid clips.
     """
     if not transcript.segments:
         return []
@@ -657,8 +678,11 @@ def select_clips_gemini(
         return fb
 
     if not api_key or not api_key.strip():
-        return _fallback("missing_api_key")
+        _log_shorts_diag("shorts_gemini_missing_key")
+        raise GeminiAPIError("missing_key", "Gemini API key is missing.")
 
+    succeeded_model = ""
+    saw_quota_error = False
     try:
         from google import genai
         from google.genai import types
@@ -696,21 +720,13 @@ def select_clips_gemini(
             f"Timestamped transcript:\n{transcript_text}"
         )
 
-        candidate_models: list[str] = []
-        for m in (
-            model_name.strip(),
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
-        ):
-            if m and m not in candidate_models:
-                candidate_models.append(m)
+        candidate_models = build_gemini_candidate_models(model_name)
 
         if progress_callback is not None:
             progress_callback(0.2)
 
         response = None
-        last_err: Exception | None = None
+        last_err_msg = ""
         for active_model in candidate_models:
             check_cancelled("shorts_ai_gemini")
             for attempt in range(1, 3):
@@ -727,30 +743,60 @@ def select_clips_gemini(
                         ),
                     )
                     check_cancelled("shorts_ai_gemini")
+                    succeeded_model = active_model
                     break
                 except OperationCancelled:
                     raise
                 except Exception as err:
-                    last_err = err
                     code = getattr(err, "code", None)
                     err_lower = str(err).lower()
-                    transient = (
-                        code in {429, 500, 502, 503, 504}
-                        or "timeout" in err_lower
-                        or "quota" in err_lower
-                    )
-                    if transient and attempt < 2:
-                        time.sleep(2.5)
-                    elif transient or code in {400, 404} or "not found" in err_lower:
+                    err_summary = f"{type(err).__name__} code={code} {str(err)[:160]}"
+                    if is_gemini_auth_error(err):
+                        _log_shorts_diag(
+                            f"shorts_gemini_auth_err model={active_model} err={err_summary}"
+                        )
+                        raise GeminiAPIError(
+                            "auth",
+                            f"Gemini API key rejected ({active_model}): {str(err)[:160]}",
+                        ) from err
+                    if is_gemini_quota_error(err):
+                        saw_quota_error = True
+                        last_err_msg = f"Gemini 429 rate limit ({active_model}): {str(err)[:160]}"
+                        _log_shorts_diag(
+                            f"shorts_gemini_429 model={active_model} attempt={attempt} err={err_summary}"
+                        )
+                        if attempt < 2 and retry_wait_sec > 0:
+                            time.sleep(retry_wait_sec)
+                        elif attempt >= 2:
+                            break
+                    elif code in {500, 502, 503, 504} or "timeout" in err_lower:
+                        last_err_msg = err_summary
+                        _log_shorts_diag(
+                            f"shorts_gemini_transient model={active_model} attempt={attempt} err={err_summary}"
+                        )
+                        if attempt < 2 and retry_wait_sec > 0:
+                            time.sleep(retry_wait_sec)
+                        elif attempt >= 2:
+                            break
+                    elif is_gemini_model_unavailable_error(err):
+                        last_err_msg = f"Gemini model unavailable ({active_model}): {str(err)[:160]}"
+                        _log_shorts_diag(
+                            f"shorts_gemini_model_unavailable model={active_model} err={err_summary}"
+                        )
                         break
                     else:
-                        return _fallback("gemini_api_error")
+                        last_err_msg = err_summary
+                        _log_shorts_diag(
+                            f"shorts_gemini_err model={active_model} err={err_summary}"
+                        )
+                        break
             if response is not None:
                 break
 
         if response is None:
-            reason = "gemini_timeout" if last_err and "timeout" in str(last_err).lower() else "gemini_models_failed"
-            return _fallback(reason)
+            err_kind = "quota" if saw_quota_error else "models_failed"
+            _log_shorts_diag(f"shorts_gemini_all_failed kind={err_kind} err={last_err_msg}")
+            raise GeminiAPIError(err_kind, last_err_msg or "All Gemini fallback models failed.")
 
         if progress_callback is not None:
             progress_callback(0.9)
@@ -758,12 +804,13 @@ def select_clips_gemini(
         raw_list = json.loads((response.text or "[]").strip())
         if not isinstance(raw_list, list):
             return _fallback("llm_json_error")
-    except OperationCancelled:
+    except (OperationCancelled, GeminiAPIError):
         raise
     except json.JSONDecodeError:
         return _fallback("llm_json_error")
-    except Exception:
-        return _fallback("gemini_error")
+    except Exception as exc:
+        _log_shorts_diag(f"shorts_gemini_error err={exc}")
+        raise GeminiAPIError("models_failed", str(exc)) from exc
 
     clips = _deduplicate_overlapping_clips(
         _parse_raw_clip_items(
@@ -778,7 +825,7 @@ def select_clips_gemini(
         progress_callback(1.0)
     if clips:
         _log_shorts_diag(
-            f"ai_ok engine=gemini clips={len(clips)} raw_candidates={len(raw_list)} "
+            f"ai_ok engine=gemini model={succeeded_model} clips={len(clips)} raw_candidates={len(raw_list)} "
             f"parse_err={reject_stats['parse_err']} dur_rej={reject_stats['dur_rejected']} "
             f"snap_rej={reject_stats['snap_rejected']}"
         )
@@ -1170,16 +1217,23 @@ def find_ollama_binary() -> str | None:
 def check_ollama_status(base_url: str = OLLAMA_BASE_URL) -> dict[str, Any]:
     """Check if Ollama CLI is installed, if server is running, and list installed local models."""
     import socket
+    from urllib.parse import urlparse
 
     binary = find_ollama_binary()
     installed_models: list[str] = []
     server_running = False
 
+    eff_url = normalize_ollama_url(base_url)
+    parsed = urlparse(eff_url)
+    raw_host = parsed.hostname or "127.0.0.1"
+    tcp_host = "127.0.0.1" if raw_host.lower() == "localhost" else raw_host
+    tcp_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
     try:
-        # Fast TCP check on 127.0.0.1:11434 avoids 4-second IPv6+IPv4 localhost timeout on Windows
-        with socket.create_connection(("127.0.0.1", 11434), timeout=0.35):
+        # Fast TCP check avoids multi-second IPv6+IPv4 localhost timeout on Windows
+        with socket.create_connection((tcp_host, tcp_port), timeout=0.35):
             pass
-        api_root = base_url.replace("localhost", "127.0.0.1").rstrip("/")
+        api_root = eff_url.replace("://localhost", "://127.0.0.1").rstrip("/")
         req = urllib.request.Request(f"{api_root}/api/tags", method="GET")
         with urllib.request.urlopen(req, timeout=1.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -35,6 +35,7 @@ from core import CACHE_DIR
 from core.logging_utils import DIAG_LOG_PATH
 from core.rough_cut import CUT_PROFILES
 from ui import (
+    APP_ICON_PATH,
     DEFAULT_GEMINI_UI_MODELS,
     DEFAULT_OLLAMA_UI_MODELS,
     WHISPER_MODEL_CHOICES,
@@ -43,6 +44,8 @@ from ui import (
     clear_analysis_cache,
     fetch_gemini_text_models,
     get_analysis_cache_stats,
+    normalize_editor_format,
+    normalize_montage_game_profile,
 )
 from ui.shorts_wizard import ShortsWizardDialog
 
@@ -75,6 +78,8 @@ class SettingsDialog(QDialog):
         self._fetch_thread: GeminiModelsFetchThread | None = None
 
         self.setWindowTitle(self.i18n.t("settings_window_title"))
+        if APP_ICON_PATH.is_file():
+            self.setWindowIcon(QIcon(str(APP_ICON_PATH)))
         self.setMinimumWidth(680)
         self.setMinimumHeight(600)
         self.resize(740, 660)
@@ -126,7 +131,9 @@ class SettingsDialog(QDialog):
             ("both", "editor_both"),
         ):
             self.combo_editor.addItem(self.i18n.t(key), code)
-        self._select_combo_data(self.combo_editor, self.settings.editor_format)
+        self._select_combo_data(
+            self.combo_editor, normalize_editor_format(self.settings.editor_format)
+        )
         form_gen.addRow(self.i18n.t("lbl_editor"), self.combo_editor)
 
         out_row = QHBoxLayout()
@@ -187,7 +194,8 @@ class SettingsDialog(QDialog):
             self.i18n.t("game_profile_war_thunder"), "war_thunder"
         )
         self._select_combo_data(
-            self.combo_montage_game_profile, self.settings.montage_game_profile
+            self.combo_montage_game_profile,
+            normalize_montage_game_profile(self.settings.montage_game_profile),
         )
         adv_form.addRow(
             self.i18n.t("lbl_montage_game_profile"), self.combo_montage_game_profile
@@ -494,6 +502,9 @@ class SettingsDialog(QDialog):
             self._sync_spins_from_profile(str(self.combo_profile.currentData() or "relaxed"))
 
     def _open_shorts_wizard(self) -> None:
+        typed_url = self.edit_ollama_url.text().strip().rstrip("/")
+        if typed_url:
+            self.settings.ollama_url = typed_url
         wiz = ShortsWizardDialog(self.settings, self.i18n, parent=self)
         if wiz.exec() == QDialog.DialogCode.Accepted:
             self._select_combo_data(self.combo_ai_engine, self.settings.shorts_engine)
@@ -593,7 +604,9 @@ class SettingsDialog(QDialog):
         self.settings.hardware = str(self.combo_hardware.currentData() or "auto")
         self.settings.output_dir = self.edit_output_dir.text().strip()
 
-        self.settings.editor_format = str(self.combo_editor.currentData() or "davinci")
+        self.settings.editor_format = normalize_editor_format(
+            self.combo_editor.currentData()
+        )
         self.settings.cut_profile = str(self.combo_profile.currentData() or "relaxed")
         self.settings.use_custom_cut = self.chk_custom_cut.isChecked()
         self.settings.custom_pad_start = round(self.sp_pad_start.value(), 2)
@@ -605,8 +618,8 @@ class SettingsDialog(QDialog):
         self.settings.custom_control_max = round(self.sp_control_max.value(), 1)
 
         self.settings.shorts_style = str(self.combo_shorts_style.currentData() or "story")
-        self.settings.montage_game_profile = str(
-            self.combo_montage_game_profile.currentData() or "generic"
+        self.settings.montage_game_profile = normalize_montage_game_profile(
+            self.combo_montage_game_profile.currentData()
         )
         self.settings.framing_mode = str(self.combo_framing_mode.currentData() or "center")
         self.settings.shorts_output_mode = str(
@@ -620,7 +633,7 @@ class SettingsDialog(QDialog):
         if new_engine in ("ollama", "gemini"):
             self.settings.shorts_wizard_completed = True
         self.settings.ollama_url = (
-            self.edit_ollama_url.text().strip() or "http://127.0.0.1:11434"
+            self.edit_ollama_url.text().strip().rstrip("/") or "http://127.0.0.1:11434"
         )
         self.settings.ollama_model = self.combo_ollama_model.currentText().strip() or "qwen2.5:7b"
         self.settings.gemini_api_key = self.edit_gemini_key.text().strip()

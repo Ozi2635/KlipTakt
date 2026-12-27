@@ -3,9 +3,8 @@
 ![CI](https://github.com/Ozi2635/KlipTakt/actions/workflows/ci.yml/badge.svg)
 ![KlipTakt](docs/screenshot.png)
 
-
 <p align="center">
-  <strong>Open-Source Multi-Track Rough Cut &amp; Vertical Shorts Engine for Desktop Creators</strong><br>
+  <strong>v1.3.0 · Open-Source Multi-Track Rough Cut, AI Edit &amp; Vertical Shorts Engine for Desktop Creators</strong><br>
   Built with Python 3.12 · PySide6 · faster-whisper · OpenCV YuNet · FFmpeg · Ollama / Gemini / Zero-AI
 </p>
 
@@ -22,55 +21,62 @@
 <a id="english"></a>
 ## 🇬🇧 Overview
 
-**KlipTakt** is a minimal, privacy-first dark-glass desktop app (`PySide6`) that turns raw multi-hour recordings (20–40 GB+) into ready-to-edit **DaVinci Resolve / Adobe Premiere Pro timelines** and vertical **9:16 Shorts**—without ever copying your source video files or locking you into cloud subscriptions.
+**KlipTakt** is a minimal, privacy-first 3-tab dark-glass desktop app (`PySide6`) — **Rough Cut · AI Edit · Shorts** — that turns raw multi-hour recordings (20–40 GB+) into ready-to-edit **DaVinci Resolve / Adobe Premiere Pro timelines** and vertical **9:16 Shorts** without copying your source videos or locking you into cloud subscriptions.
 
-### Key Capabilities
+### Key Capabilities (`v1.3.0`)
 
 1. **Multi-Track Rough Cut Engine (`.fcpxml` & `.xml`)**
-   - **Smart Multi-Track Audio Detection**: Scans all audio streams via shared `ffprobe` + parallel `volumedetect` to distinguish Game/Desktop audio, Microphone audio, OBS Mix tracks, and empty tracks.
-   - **Frame-Accurate Synced Microphone WAV**: Exports active auxiliary microphone tracks as sample-accurate 48 kHz PCM WAVs (with cooperative cancellation) attached cleanly to **DaVinci Resolve FCPXML v1.9** (`lane="-1"`) and **Adobe Premiere Pro XMEML v5** (`V1 + A1 + A2` locked with symmetric `<link>` groups).
-   - **Shared Whisper Cache & Instant Re-Planning**: Word-level `faster-whisper` (`large-v3`, automatic CUDA `float16` / CPU `int8` fallback) transcript cache is shared between **Rough Cut** and **Shorts** so Whisper never runs twice on the same recording. Changing cut profiles (**Tight**, **Balanced**, **Relaxed**) rebuilds the timeline in **under 1 second**.
-   - **Full Unicode Path Support**: RFC-compliant UTF-8 URL encoding for Turkish, Cyrillic, and Chinese file paths across both DaVinci and Premiere XML formats.
+   - **3-Channel Audio Support (Mic + Game + Discord / A3)**: Scans all audio streams via shared `ffprobe` + parallel `volumedetect` to classify Game/Desktop audio, Microphone, optional Discord/Friend voice (3rd track), OBS Mix, and empty tracks.
+   - **Frame-Accurate Synced Auxiliary WAVs**: Exports active auxiliary tracks (Mic & Discord) as sample-accurate 48 kHz PCM WAVs attached cleanly to **DaVinci Resolve FCPXML v1.9** (`lane="-1"`, `lane="-2"`) and **Adobe Premiere Pro XMEML v5** (`V1 + A1 + A2 + A3` locked with symmetric `<link>` groups).
+   - **Shared Whisper Cache & Multi-Window Auto Language Detection**: Word-level `faster-whisper` (`large-v3` / `medium` / `small` / `base`, CUDA `float16` / CPU `int8` fallback) uses 3-window active-speech voting for reliable auto language detection and shares a single transcript cache (including 3-track `t1_t3` mixes) across **Rough Cut**, **AI Edit**, and **Shorts**.
 
-2. **3-Engine Vertical Shorts Generator (35–50s, 1080×1920)**
+2. **AI Edit Tab (Transcript-Based Smart Cutting)**
+   - **Local AI (Ollama) & Cloud AI (Google Gemini)**: Powered by a single-source Gemini model manager (`core/gemini_models.py`, default `gemini-3.5-flash-lite`) with automatic fallback rotation on `404`/`429` and immediate clear errors on `401`/`403` or full-quota exhaustion (zero silent 0-cut failures).
+   - **Lossless `Disable` Mode & Custom Edit Notes**: Choose **Hard Cut** or **Disable** (keeps dropped blocks disabled on the timeline with `[AI-Eleme]` markers across all audio tracks), guide the AI with a custom edit note, and control drop caps (**Light 30% · Balanced 50% · Strict 70%**) with automatic multi-track audio action protection.
+   - **Synced NLE Selector**: Direct `DaVinci | Premiere | Both` selector synchronized across Rough Cut, AI Edit, and Settings.
+
+3. **Vertical Shorts Generator (35–50s, 1080×1920)**
    - **Story & Action Montage Modes**:
-     - *Story / Podcast*: **Local AI (Ollama)** with isolated subprocess VRAM cleanup, **Fast Mode (No AI)** using speech density + audio energy peaks, or optional **Google Gemini API** (`gemini-2.5-flash` fallback chain). Includes sentence-boundary & trailing-fragment protection plus transparent fallback notices.
-     - *Action Montage*: Pluggable `GameDetector` profile architecture — game-agnostic **`generic`** motion/audio detector by default, plus an optional **`war_thunder`** profile (temporal-delta kill banner, death-card rejection, plane/tank separation).
-   - **CPU Smart Reframing (Center / Podcast / Hybrid Split Facecam)**: Powered by the bundled MIT-licensed OpenCV **YuNet ONNX** detector (`0 MB GPU VRAM`). Supports speaker tracking with scene-cut reset, `1416px + 500px` split facecam layouts with **Content ROI** auto-zoom, and `screen_fit` B-roll framing — matched consistently between rendered MP4 and NLE XML exports.
-   - **5-Mode Shorts Output**: Export `MP4 Only`, `MP4 + DaVinci (.fcpxml)`, `MP4 + Premiere (.xml)`, `DaVinci Only`, or `Premiere Only`.
-   - **HUD-Friendly Subtitles (`.ass`)**: `+0.5s` end breathing pad, CJK character-level line wrapping (10–12 chars + punctuation for Chinese), automatic CJK/Cyrillic font selection (zero `□□□` tofu boxes), safe `MarginV` adjustment for facecams, and companion `.txt` metadata in the video's spoken language.
+     - *Story / Podcast*: Local AI (**Ollama** with custom `ollama_url` support and isolated subprocess VRAM cleanup), **Fast Mode (No AI)**, or **Google Gemini API**. Includes CPU **YuNet ONNX** Smart Reframing (`Center` / `Podcast` / `Split Facecam + Content ROI`, `0 MB GPU VRAM`).
+     - *Action Montage*: Dynamic **Game Profile** selector (`Generic` for all games / `War Thunder` HUD kill-banner & vehicle detection) synced with Settings, using fixed 9:16 center framing.
+   - **Full 3-Track (Discord) Shorts Parity**: Shares the exact 3-track Whisper cache, mixes Mic + Game + Discord into MP4 (`amix` + `alimiter`), and exports the 3rd audio track in DaVinci/Premiere Shorts XMLs.
+   - **5-Mode Output & HUD-Friendly `.ass` Subtitles**: Export `MP4 Only`, `MP4 + DaVinci`, `MP4 + Premiere`, `DaVinci Only`, or `Premiere Only`, with CJK character-wrap and Cyrillic/Latin font selection.
 
-3. **Headless Architecture & Diagnostics**
-   - Clean `core/pipeline.py` orchestration layer with zero `PySide6` dependency, decoupled from the thin `QThread` UI worker.
-   - Centralized cooperative cancellation (`core/cancellation.py`), pure-ASCII temporary workspaces, pipe-deadlock-safe FFmpeg logging, and unified UTC ISO-8601 diagnostic/crash logging (`logs/klipTakt.log`) with global exception hooks so `baslat.vbs` never crashes silently.
+4. **Overwrite Protection, 4-Card Settings & Headless Architecture**
+   - **Automatic Output Numbering & Fingerprinted Plans**: Existing outputs are never silently overwritten (`_2`, `_3`, …), and `.cache` plan files include a short file fingerprint so identically named recordings never collide.
+   - **4-Card Settings & Diagnostics**: Dedicated cards for General & Output, Speech & Transcript (Whisper), AI Engine (Ollama URL/model + editable Gemini model with live API fetch), and Cache & Maintenance (`.cache` JSON cleanup preserving thumbnails + logs folder). Global crash hooks log to `logs/klipTakt.log`.
 
 ### Project Structure
 
 ```text
 KlipTakt/
+├── assets/
+│   └── kliptakt.ico        # Multi-resolution (16–256px) window & Windows taskbar icon
 ├── core/
-│   ├── pipeline.py         # Headless (PySide6-free) Rough Cut & Shorts orchestrators
-│   ├── transcriber.py      # Shared faster-whisper (CUDA float16 / CPU int8) + subprocess VRAM isolation
-│   ├── audio_analyzer.py   # Shared ffprobe + volumedetect track classifier + 100ms action peak analyzer
+│   ├── pipeline.py         # Headless (PySide6-free) Rough Cut, AI Edit & Shorts orchestrators
+│   ├── ai_edit.py          # Windowed LLM AI Edit planner (Cut / Disable, 30/50/70% caps, action guard)
+│   ├── gemini_models.py    # Single-source Gemini defaults, fallback chain & error classification
+│   ├── transcriber.py      # Shared faster-whisper + multi-window language vote + subprocess VRAM isolation
+│   ├── audio_analyzer.py   # Shared ffprobe + volumedetect track classifier (Mic/Game/Discord/Mix)
 │   ├── rough_cut.py        # Cached JSON rough cut planner (Tight / Balanced / Relaxed profiles)
 │   ├── shorts_ai.py        # 3-mode 35-50s selector (Local Ollama / Gemini API / Fast No-AI)
 │   ├── shorts_montage.py   # Action Montage builder + pluggable GameDetector (generic / war_thunder)
-│   ├── smart_reframe.py    # CPU YuNet Smart Reframe (Center / Podcast / Hybrid Split Facecam + ROI)
+│   ├── smart_reframe.py    # Offline CPU YuNet Smart Reframe (Center / Podcast / Split Facecam + ROI)
 │   ├── subtitle_gen.py     # Vertical .ass subtitle builder (Chinese char-wrap & Cyrillic/Latin fonts)
-│   ├── shorts_render.py    # FFmpeg 16:9 -> 9:16 (1080x1920) render + .ass burn + .txt metadata
+│   ├── shorts_render.py    # FFmpeg 16:9 -> 9:16 render + 3-track amix + .ass burn + .txt metadata
 │   ├── cancellation.py     # Cooperative ProcessController & subprocess cleanup
 │   ├── logging_utils.py    # Unified UTC ISO-8601 diagnostic & crash logger
 │   └── models/             # Bundled MIT YuNet ONNX face detector (face_detection_yunet_2023mar.onnx)
 ├── exporters/
 │   ├── __init__.py         # Shared probe wrapper, cancellable WAV exporter, UTF-8 URI helpers
-│   ├── davinci_fcpxml.py   # DaVinci Resolve FCPXML v1.9 + lane="-1" WAV + 9:16 split/screen_fit
-│   └── premiere_xml.py     # Premiere Pro XMEML v5 (.xml) + V1+A1+A2 <link> locking + 9:16 split/fit
+│   ├── davinci_fcpxml.py   # DaVinci Resolve FCPXML v1.9 + lane="-1/-2" WAV + disabled clips + 9:16
+│   └── premiere_xml.py     # Premiere Pro XMEML v5 (.xml) + V1+A1+A2+A3 <link> locking + disabled clips
 ├── ui/
-│   ├── app.py              # Minimal 3-block dark-glass HUD (PySide6) + global crash hooks
-│   ├── settings_dialog.py  # Compact 3-card settings dialog (incl. Montage Game Profile)
+│   ├── app.py              # 3-tab dark-glass HUD (Rough Cut · AI Edit · Shorts) + crash hooks
+│   ├── settings_dialog.py  # 4-card dark-glass settings (incl. Whisper model, Gemini fetch, cache tools)
 │   └── shorts_wizard.py    # Smart GPU/VRAM detection & one-click Ollama model wizard
 ├── tests/                  # Fast mock-based pytest unit suite (zero GPU/FFmpeg/network required)
-├── locales/                # Full UI localization: tr.json, en.json, de.json, ru.json, zh.json
+├── locales/                # Full 5-language UI parity: tr.json, en.json, de.json, ru.json, zh.json
 ├── .github/workflows/      # Lightweight Windows CI workflow (ci.yml)
 ├── kurulum.bat             # One-click Windows setup (Python 3.12, FFmpeg, .venv, optional CUDA libs)
 └── baslat.vbs              # Console-free silent launcher (.venv\Scripts\pythonw.exe ui\app.py)
@@ -84,8 +90,6 @@ KlipTakt/
 
 ### Running Tests
 
-The unit test suite requires only lightweight dependencies (`pytest` + `numpy`) with zero GPU, FFmpeg, or network access:
-
 ```bash
 pip install -r requirements-dev.txt
 pytest -v
@@ -98,49 +102,60 @@ pytest -v
 ---
 
 <a id="türkçe"></a>
-## 🇹🇷 Türkçe Özet
+## 🇹🇷 Türkçe Özet (`v1.3.0`)
 
-**KlipTakt**, 20–40 GB boyutundaki çok kanallı ham kayıtları kopyalamadan doğrudan yerinde okuyan açık kaynaklı bir **Kaba Kurgu** ve **Dikey Shorts (9:16)** masaüstü uygulamasıdır.
-- **Kaba Kurgu**: Oyun/masaüstü sesi aksiyon piklerini ve mikrofon konuşmalarını (`faster-whisper large-v3`) birleştirir; DaVinci Resolve (`.fcpxml` v1.9, `lane="-1"` senkron WAV) ve Premiere Pro (`.xml` XMEML v5, `V1+A1+A2` kilitli) çıktılarını üretir. Ortak Whisper önbelleği sayesinde Kaba Kurgu ve Shorts aynı videoda transkripti iki kez çalıştırmaz.
-- **Shorts Üretici**: Lokal AI (**Ollama**), **AI'sız Hızlı Mod** veya **Gemini API** ile 35–50 sn Hikâye ya da eklenti tabanlı **Aksiyon Montajı** (`generic` varsayılan + opsiyonel `war_thunder` profili) üretir. CPU tabanlı **YuNet ONNX** Akıllı Kadraj (`Merkez` / `Podcast` / `Bölünmüş Facecam + Content ROI`), 5'li çıktı modu (`MP4` / `DaVinci` / `Premiere`) ve CJK/Kiril `.ass` altyazı desteği sunar.
-- **Kurulum & Test**: `kurulum.bat` → `baslat.vbs`. Birim testler için: `pip install -r requirements-dev.txt && pytest -v`.
+**KlipTakt**, 20–40 GB boyutundaki çok kanallı ham kayıtları kopyalamadan doğrudan yerinde işleyen 3 sekmeli koyu cam HUD masaüstü uygulamasıdır (**Kaba Kurgu · AI Kurgu · Shorts**).
+
+- **Kaba Kurgu**: Oyun/masaüstü sesi, mikrofon ve opsiyonel **3. kanal Discord/arkadaş sesini** (`Mic + Game + Discord`) algılar; çok pencereli otomatik dil algılamalı `faster-whisper` önbelleğini paylaşır ve DaVinci Resolve (`.fcpxml` v1.9) + Premiere Pro (`.xml` XMEML v5) çıktılarını senkron WAV'larla üretir.
+- **AI Kurgu**: Lokal AI (**Ollama**, özel `ollama_url` destekli) veya bulut **Google Gemini** (tek kaynak otomatik yedek model geçişi + `401/403` ve tam kota koruması) ile transkript tabanlı akıllı eleme yapar. Sıfır-kayıplı **Devre Dışı Bırak** (`disabled`) modu, özel kurgu notu, agresiflik tavanları (**%30 / %50 / %70**), çok kanallı ses aksiyon koruması ve senkron NLE seçicisi sunar.
+- **Shorts (9:16, 35–50 sn)**: **Anlatım** modunda çevrimdışı CPU **YuNet ONNX** Akıllı Kadraj (`Merkez / Podcast / Facecam + Content ROI`), **Montaj** modunda dinamik **Oyun Profili** (`Genel / War Thunder`) seçicisi sunar. 3. kanal Discord sesini hem ortak Whisper önbelleğinde hem MP4 miksajında hem de Shorts XML'lerinde eksiksiz destekler.
+- **Üzerine Yazma Koruması & 4 Kartlı Ayarlar**: Çıktı dosyaları eski dosyayı ezmeden otomatik numaralandırılır (`_2`, `_3`), `.cache` planları dosya parmak iziyle saklanır.
+- **Kurulum & Test**: `kurulum.bat` → `baslat.vbs`. Birim testler: `pip install -r requirements-dev.txt && pytest -v`.
 
 ---
 
 <a id="deutsch"></a>
-## 🇩🇪 Kurzbeschreibung (Deutsch)
+## 🇩🇪 Kurzbeschreibung (`v1.3.0`, Deutsch)
 
-**KlipTakt** ist eine schlanke Open-Source-Desktop-Anwendung (`PySide6`) für automatisierten **Mehrspur-Rohschnitt** und **vertikale 9:16-Shorts**.
-- **Rohschnitt**: Analysiert Spiel-/Systemaudio und Mikrofonspuren ohne Dateikopie, teilt den Whisper-Cache mit dem Shorts-Modul und exportiert nach **DaVinci Resolve (`.fcpxml`)** sowie **Adobe Premiere Pro (`.xml`)** inklusive synchroner 48-kHz-WAV und Farbmarkern.
-- **Shorts-Generator**: Drei Engines (**Ollama** mit VRAM-Freigabe, **Schnellmodus ohne KI**, **Gemini API**), Story- & Action-Montage-Modi (`generic` + optional `war_thunder`), CPU-**YuNet Smart Reframe** (Center / Podcast / Split Facecam + Content ROI) und 5 Ausgabeoptionen.
-- **Installation & Tests**: `kurulum.bat` → `baslat.vbs`. Tests: `pip install -r requirements-dev.txt && pytest -v`.
+**KlipTakt** ist eine schlanke Open-Source-Desktop-App (`PySide6`) mit 3-Tab-Dark-Glass-HUD (**Rohschnitt · KI-Schnitt · Shorts**) für Mehrspuraufnahmen ohne Dateikopie.
+
+- **Rohschnitt**: Erkennt Spiel-/Systemaudio, Mikrofon und optional eine **3. Discord-/Sprachspur**, nutzt Mehr-Fenster-Spracherkennung (`faster-whisper`) mit gemeinsamem Cache und exportiert nach **DaVinci Resolve (`.fcpxml`)** & **Premiere Pro (`.xml`)** inklusive synchroner 48-kHz-WAVs.
+- **KI-Schnitt**: Transkriptbasierte Auswahl über **Ollama** (inkl. benutzerdefinierter `ollama_url`) oder **Google Gemini** (zentrale Fallback-Modellkette, sofortige `401/403`- & Kontingent-Meldungen), verlustfreier **Deaktivieren**-Modus (`disabled`), eigene Schnittnotiz, Schnittstärken (**30 % / 50 % / 70 %**) und automatischer Mehrspur-Actionschutz.
+- **Shorts (9:16)**: **Story**-Modus mit Offline-CPU-**YuNet-ONNX** Smart Framing (`Mitte / Podcast / Split Facecam + Content ROI`) und **Montage**-Modus mit dynamischem **Spielprofil** (`Allgemein / War Thunder`), voller 3-Spur-Discord-Unterstützung sowie automatischer Dateinummerierung (`_2`, `_3`) gegen Überschreiben.
+- **Start & Tests**: `kurulum.bat` → `baslat.vbs`. Tests: `pip install -r requirements-dev.txt && pytest -v`.
 
 ---
 
 <a id="русский"></a>
-## 🇷🇺 Краткий обзор (Русский)
+## 🇷🇺 Краткий обзор (`v1.3.0`, Русский)
 
-**KlipTakt** — открытое настольное приложение (`PySide6`) для автоматического **чернового монтажа** многодорожечных записей и нарезки вертикальных **Shorts (9:16)**.
-- **Черновой монтаж**: Читает крупные файлы (20–40 ГБ+) напрямую без копирования, использует общий кэш Whisper с режимом Shorts и экспортирует таймлайн для **DaVinci Resolve (`.fcpxml`)** и **Adobe Premiere Pro (`.xml`)** с синхронным WAV и маркерами.
-- **Генератор Shorts**: Три движка (**Ollama** с очисткой VRAM, **Быстрый режим без ИИ**, **Gemini API**), режимы *Рассказ* и *Экшен-монтаж* (`generic` по умолчанию + профиль `war_thunder`), CPU **YuNet Smart Reframe** (Центр / Подкаст / Сплит Facecam + Content ROI) и 5 режимов вывода.
+**KlipTakt** — открытое настольное приложение (`PySide6`) с 3-вкладочным тёмным HUD (**Черновой монтаж · ИИ-монтаж · Shorts**) для обработки многодорожечных записей (20–40 ГБ+) без копирования файлов.
+
+- **Черновой монтаж**: Определяет звук игры, микрофон и опциональную **3-ю дорожку Discord**, использует многооконное автоопределение языка (`faster-whisper`) с общим кэшем и экспортирует таймлайны **DaVinci Resolve (`.fcpxml`)** и **Premiere Pro (`.xml`)** с синхронными WAV.
+- **ИИ-монтаж**: Умная отборка по транскрипту через локальный **Ollama** (с поддержкой пользовательского `ollama_url`) или облачный **Google Gemini** (единая цепочка резервных моделей + явные ошибки `401/403` и квоты), режим без потерь **Отключить** (`disabled`), заметка для ИИ и пороги агрессивности (**30% / 50% / 70%**).
+- **Shorts (9:16)**: Режим **Рассказ** с офлайн CPU **YuNet ONNX** Smart Framing (`Центр / Подкаст / Facecam + Content ROI`) и режим **Монтаж** с динамическим **Профилем игры** (`Общий / War Thunder`), полной поддержкой 3-й дорожки Discord и автонумерацией (`_2`, `_3`) для защиты от перезаписи.
 - **Запуск и тесты**: `kurulum.bat` → `baslat.vbs`. Тесты: `pip install -r requirements-dev.txt && pytest -v`.
 
 ---
 
 <a id="中文"></a>
-## 🇨🇳 中文简介
+## 🇨🇳 中文简介 (`v1.3.0`)
 
-**KlipTakt** 是一款轻量、开源的深色毛玻璃桌面应用（`PySide6`），专为长视频多音轨**自动粗剪**与 **9:16 竖屏短视频**生成打造。
-- **多音轨粗剪**：原位读取 20–40 GB+ 录屏文件（零文件复制），与 Shorts 共享 Whisper 转录缓存，导出支持中文/西里尔/土耳其语路径编码的 **DaVinci Resolve (`.fcpxml`)** 与 **Adobe Premiere Pro (`.xml`)** 时间线及同步麦克风 WAV。
-- **Shorts 生成与智能构图**：支持 **本地 Ollama AI**（独立子进程释放显存）、**无 AI 极速模式** 与 **Gemini API**；支持故事模式与可插拔 `GameDetector` 高燃混剪模式（默认通用 `generic`，可选 `war_thunder`）；内置基于 MIT **YuNet ONNX** 的纯 CPU 智能构图（居中 / 播客 / 分屏摄像头 + Content ROI），支持 5 种 MP4/XML 输出组合与中文智能断行 `.ass` 字幕。
+**KlipTakt** 是一款轻量、开源的三标签深色毛玻璃桌面应用（`PySide6`：**粗剪 · AI 剪辑 · Shorts**），原位读取 20–40 GB+ 多音轨录屏（零文件复制）。
+
+- **多音轨粗剪**：自动识别游戏音轨、麦克风与可选 **第 3 轨 Discord 语音**，支持多窗口自动语言识别与跨模块共享 `faster-whisper` 转录缓存，导出 **DaVinci Resolve (`.fcpxml`)** 与 **Premiere Pro (`.xml`)** 时间线及同步 48 kHz WAV。
+- **AI 剪辑**：支持本地 **Ollama**（支持自定义 `ollama_url`）与云端 **Google Gemini**（统一备用模型自动切换及 `401/403`、配额错误明确提示）；提供无损 **禁用片段**（`disabled`）模式、自定义剪辑备注、**30% / 50% / 70%** 剔除上限以及多音轨音频动作保护。
+- **Shorts（9:16 竖屏）**：**故事模式**内置离线纯 CPU **YuNet ONNX** 智能构图（居中 / 播客 / 分屏摄像头 + Content ROI），**混剪模式**提供动态 **游戏配置**（通用 / War Thunder），完整支持第 3 轨 Discord 混音/XML 与自动编号（`_2`、`_3`）防覆盖保护。
 - **启动与测试**：Windows 下运行 `kurulum.bat` → `baslat.vbs`。单元测试：`pip install -r requirements-dev.txt && pytest -v`。
 
 ---
 
 ## 🗺️ Community Roadmap
 
-- [x] **Smart Facecam / Hybrid Split Reframing (9:16)**: CPU YuNet ONNX speaker tracking, `1416/500` split facecam, and Content ROI auto-zoom across MP4 & NLE XML exports.
-- [ ] **Multi-Track A3 (Discord / Friend Voice) Roles**: Explicit per-track role assignment beyond automatic 2-track + mix classification.
+- [x] **Smart Facecam / Hybrid Split Reframing (9:16)**: Offline CPU YuNet ONNX speaker tracking, `1416/500` split facecam, and Content ROI auto-zoom across MP4 & NLE XML exports.
+- [x] **Multi-Track A3 (Discord / Friend Voice) Roles**: Full 3-track support across Rough Cut, AI Edit, and Shorts (shared Whisper cache, MP4 mixing, and NLE XML tracks).
+- [x] **Transcript-Based AI Edit Mode**: Windowed Ollama & Gemini smart cutting with lossless `Disable` mode, custom edit notes, and automatic fallback.
+- [ ] **Visual Kill / Action Protection for AI Edit (v1.4)**: VLM/visual action guard alongside multi-track audio protection.
 - [ ] **Hardware NVENC / AMF / QSV Encoding Toggle**: Optional GPU-accelerated H.264/HEVC encoding for faster batch Shorts rendering.
 - [ ] **Animated Word-by-Word Karaoke Subtitles**: Optional active-word highlight tags (`\k` / color pop) in `.ass` subtitle styles.
 - [ ] **macOS & Linux Launcher Scripts**: Native `install.sh` and `.desktop` / `.app` wrappers alongside Windows `kurulum.bat`.
@@ -151,4 +166,3 @@ pytest -v
 Copyright (C) 2026 **Ozi2635**
 
 KlipTakt is free software licensed under the [GNU General Public License v3.0](LICENSE). Anyone is free to use, study, share, and modify it, provided that original copyright attribution is preserved and any derivative work is also distributed under GPLv3. Contributions, issues, and pull requests are welcome!
-

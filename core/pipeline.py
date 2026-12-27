@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Callable
 
-from core import CACHE_DIR
+from core import CACHE_DIR, build_plan_cache_path, get_unique_path
 from core.audio_analyzer import analyze_action_peaks, detect_audio_tracks, probe_media
 from core.cancellation import (
     ProcessController,
@@ -50,6 +50,7 @@ from core.transcriber import (
     TranscriptResult,
     build_transcript_cache_path,
     extract_16k_mono_wav,
+    extract_speech_16k_mono_wav,
     format_hh_mm_ss,
     load_wav_as_numpy,
     transcribe_in_subprocess,
@@ -102,6 +103,7 @@ class ShortsConfig:
     framing_mode: str = "center"  # "center" | "podcast" | "split_facecam"
     shorts_output_mode: str = "mp4_davinci"
     ollama_model: str = "qwen2.5:7b"
+    ollama_url: str = "http://localhost:11434"
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
     initial_prompt: str = ""
@@ -179,8 +181,7 @@ def run_rough_cut_pipeline(
                 "control_max_duration": config.custom_control_max,
             }
 
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        plan_path = CACHE_DIR / f"{video_path.stem}_rough_plan.json"
+        plan_path = build_plan_cache_path(video_path, "rough", cache_dir=CACHE_DIR)
         plan = build_rough_cut_plan(
             analysis_data=analysis_data,
             output_plan_path=plan_path,
@@ -192,14 +193,20 @@ def run_rough_cut_pipeline(
         check_cancelled("rough_cut_export", eff_ctrl)
         fmt = config.editor_format
         stem = video_path.stem
+        created_files: list[str] = []
+        output_files: list[str] = []
 
         if fmt in {"davinci", "both"}:
-            fcpxml_out = out_dir / f"{stem}_rough_cut.fcpxml"
+            fcpxml_out = get_unique_path(out_dir / f"{stem}_rough_cut.fcpxml")
             export_davinci_fcpxml(plan, fcpxml_out, reuse_wav=True)
+            created_files.append(fcpxml_out.name)
+            output_files.append(str(fcpxml_out))
 
         if fmt in {"premiere", "both"}:
-            xml_out = out_dir / f"{stem}_premiere.xml"
+            xml_out = get_unique_path(out_dir / f"{stem}_premiere.xml")
             export_premiere_xml(plan, xml_out, reuse_wav=True)
+            created_files.append(xml_out.name)
+            output_files.append(str(xml_out))
 
         _emit(progress_callback, 100, "status_exporting_xml")
         summary = plan["ozet"]
@@ -208,6 +215,8 @@ def run_rough_cut_pipeline(
             "raw_min": f"{summary['ham_sure_dk']:.1f}",
             "cut_min": f"{summary['kaba_kurgu_sure_dk']:.1f}",
             "saved": f"{summary['kazanc_yuzde']:.0f}",
+            "files": created_files,
+            "output_files": output_files,
             "output_dir": str(out_dir),
         }
     finally:
@@ -238,11 +247,19 @@ def run_shorts_pipeline(
             probe["ses_akislari"],
             mic_override=config.mic_track,
             game_override=config.game_track,
+            secondary_speech_override=config.secondary_speech_track,
             quick_scan=True,
             duration_sec=float(probe["video"]["sure_sn"]),
         )
         mic_stream_idx = int(tracks["mikrofon_indeks"])
         game_stream_idx = int(tracks["oyun_indeks"])
+        raw_sec_idx = tracks.get("ikincil_konusma_indeks")
+        sec_stream_idx: int | None = (
+            int(raw_sec_idx)
+            if raw_sec_idx is not None
+            and int(raw_sec_idx) not in (mic_stream_idx, game_stream_idx)
+            else None
+        )
 
         tr_cache = build_transcript_cache_path(
             video_path=video_path,
@@ -250,6 +267,7 @@ def run_shorts_pipeline(
             language=config.speech_lang,
             model_name=config.model_name,
             initial_prompt=config.initial_prompt,
+            secondary_audio_stream_index=sec_stream_idx,
         )
 
         engine = config.shorts_engine
@@ -282,9 +300,17 @@ def run_shorts_pipeline(
                     if transcript is None and engine != "fast":
                         _emit(progress_callback, 6, "status_extracting_audio")
                         mic_wav = tmp_path / "shorts_mic_16k.wav"
-                        extract_16k_mono_wav(
-                            video_path, mic_wav, audio_stream_index=mic_stream_idx
-                        )
+                        if sec_stream_idx is not None:
+                            extract_speech_16k_mono_wav(
+                                video_path,
+                                mic_wav,
+                                audio_stream_index=mic_stream_idx,
+                                secondary_audio_stream_index=sec_stream_idx,
+                            )
+                        else:
+                            extract_16k_mono_wav(
+                                video_path, mic_wav, audio_stream_index=mic_stream_idx
+                            )
                         _emit(progress_callback, 14, "status_transcribing")
                         transcript = transcribe_in_subprocess(
                             wav_path=mic_wav,
@@ -346,8 +372,8 @@ def run_shorts_pipeline(
                             status_step,
                             {"current": idx, "total": total} if want_mp4 else {},
                         )
-                        out_mp4 = out_dir / f"{stem}_montage_{idx:02d}.mp4"
-                        out_txt = out_dir / f"{stem}_montage_{idx:02d}.txt"
+                        out_mp4 = get_unique_path(out_dir / f"{stem}_montage_{idx:02d}.mp4")
+                        out_txt = get_unique_path(out_dir / f"{stem}_montage_{idx:02d}.txt")
 
                         if want_mp4:
                             render_montage_video(
@@ -355,6 +381,7 @@ def run_shorts_pipeline(
                                 hits=seq.hits,
                                 output_mp4_path=out_mp4,
                                 audio_stream_indices=[game_stream_idx, mic_stream_idx],
+                                secondary_speech_track=sec_stream_idx,
                                 tmp_dir=tmp_path,
                             )
                             created_files.append(out_mp4.name)
@@ -380,7 +407,9 @@ def run_shorts_pipeline(
                         if want_davinci or want_premiere:
                             nle_plan = build_montage_nle_plan(video_path, seq, tracks)
                             if want_davinci:
-                                fcpxml_path = out_dir / f"{stem}_montage_{idx:02d}.fcpxml"
+                                fcpxml_path = get_unique_path(
+                                    out_dir / f"{stem}_montage_{idx:02d}.fcpxml"
+                                )
                                 export_davinci_fcpxml(
                                     nle_plan,
                                     fcpxml_path,
@@ -390,7 +419,9 @@ def run_shorts_pipeline(
                                 created_files.append(fcpxml_path.name)
                                 xml_count += 1
                             if want_premiere:
-                                xml_path = out_dir / f"{stem}_montage_{idx:02d}.xml"
+                                xml_path = get_unique_path(
+                                    out_dir / f"{stem}_montage_{idx:02d}.xml"
+                                )
                                 export_premiere_xml(
                                     nle_plan,
                                     xml_path,
@@ -426,7 +457,17 @@ def run_shorts_pipeline(
                 if transcript is None:
                     _emit(progress_callback, 6, "status_extracting_audio")
                     mic_wav = tmp_path / "shorts_mic_16k.wav"
-                    extract_16k_mono_wav(video_path, mic_wav, audio_stream_index=mic_stream_idx)
+                    if sec_stream_idx is not None:
+                        extract_speech_16k_mono_wav(
+                            video_path,
+                            mic_wav,
+                            audio_stream_index=mic_stream_idx,
+                            secondary_audio_stream_index=sec_stream_idx,
+                        )
+                    else:
+                        extract_16k_mono_wav(
+                            video_path, mic_wav, audio_stream_index=mic_stream_idx
+                        )
 
                     _emit(progress_callback, 14, "status_transcribing")
                     transcript = transcribe_in_subprocess(
@@ -474,6 +515,7 @@ def run_shorts_pipeline(
                     clips = select_clips_ollama(
                         transcript=transcript,
                         model_name=config.ollama_model,
+                        base_url=config.ollama_url,
                         min_duration=35,
                         max_duration=50,
                         progress_callback=lambda r: _emit(
@@ -531,8 +573,8 @@ def run_shorts_pipeline(
                         {"current": idx, "total": total} if want_mp4 else {},
                     )
 
-                    out_mp4 = out_dir / f"{stem}_shorts_{idx:02d}.mp4"
-                    out_txt = out_dir / f"{stem}_shorts_{idx:02d}.txt"
+                    out_mp4 = get_unique_path(out_dir / f"{stem}_shorts_{idx:02d}.mp4")
+                    out_txt = get_unique_path(out_dir / f"{stem}_shorts_{idx:02d}.txt")
 
                     reframe_shots = None
                     vid_info = probe["video"]
@@ -578,6 +620,7 @@ def run_shorts_pipeline(
                             output_mp4_path=out_mp4,
                             burn_subtitles=line_count > 0,
                             audio_stream_indices=[game_stream_idx, mic_stream_idx],
+                            secondary_speech_track=sec_stream_idx,
                             reframe_shots=reframe_shots,
                         )
                         created_files.append(out_mp4.name)
@@ -599,7 +642,9 @@ def run_shorts_pipeline(
                             reframe_shots=reframe_shots,
                         )
                         if want_davinci:
-                            fcpxml_path = out_dir / f"{stem}_shorts_{idx:02d}.fcpxml"
+                            fcpxml_path = get_unique_path(
+                                out_dir / f"{stem}_shorts_{idx:02d}.fcpxml"
+                            )
                             export_davinci_fcpxml(
                                 nle_plan,
                                 fcpxml_path,
@@ -609,7 +654,9 @@ def run_shorts_pipeline(
                             created_files.append(fcpxml_path.name)
                             xml_count += 1
                         if want_premiere:
-                            xml_path = out_dir / f"{stem}_shorts_{idx:02d}.xml"
+                            xml_path = get_unique_path(
+                                out_dir / f"{stem}_shorts_{idx:02d}.xml"
+                            )
                             export_premiere_xml(
                                 nle_plan,
                                 xml_path,
@@ -737,9 +784,8 @@ def run_ai_edit_pipeline(
 
         check_cancelled("ai_edit", eff_ctrl)
         _emit(progress_callback, 88, "status_planning")
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
         stem = video_path.stem
-        plan_path = CACHE_DIR / f"{stem}_ai_edit_plan.json"
+        plan_path = build_plan_cache_path(video_path, "ai_edit", cache_dir=CACHE_DIR)
         plan = build_ai_edit_plan(
             analysis_data=analysis_data,
             selection=selection,
@@ -752,13 +798,20 @@ def run_ai_edit_pipeline(
         _emit(progress_callback, 92, "status_exporting_xml")
         check_cancelled("ai_edit_export", eff_ctrl)
         fmt = config.export_format
+        created_files: list[str] = []
+        output_files: list[str] = []
         if fmt in {"davinci", "both"}:
-            fcpxml_out = out_dir / f"{stem}_ai_edit.fcpxml"
+            fcpxml_out = get_unique_path(out_dir / f"{stem}_ai_edit.fcpxml")
             export_davinci_fcpxml(plan, fcpxml_out, reuse_wav=True)
+            created_files.append(fcpxml_out.name)
+            output_files.append(str(fcpxml_out))
 
         if fmt in {"premiere", "both"}:
-            xml_out = out_dir / f"{stem}_ai_edit_premiere.xml"
+            check_cancelled("ai_edit_export", eff_ctrl)
+            xml_out = get_unique_path(out_dir / f"{stem}_ai_edit_premiere.xml")
             export_premiere_xml(plan, xml_out, reuse_wav=True)
+            created_files.append(xml_out.name)
+            output_files.append(str(xml_out))
 
         _emit(progress_callback, 100, "status_exporting_xml")
         summary = plan["ozet"]
@@ -775,6 +828,8 @@ def run_ai_edit_pipeline(
             "windows_kept_failsafe": ai_summary["windows_kept_failsafe"],
             "last_error": ai_summary.get("last_error", ""),
             "output_mode": ai_summary["output_mode"],
+            "files": created_files,
+            "output_files": output_files,
             "output_dir": str(out_dir),
         }
     finally:

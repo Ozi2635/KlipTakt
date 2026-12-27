@@ -293,6 +293,104 @@ def extract_16k_mono_wav(
             ctrl.unregister_temp_dir(str(work_dir))
 
 
+def extract_speech_16k_mono_wav(
+    video_path: Path,
+    wav_path: Path,
+    audio_stream_index: int = 0,
+    secondary_audio_stream_index: int | None = None,
+) -> Path:
+    """Extract primary speech track (or Mic + Discord amix when secondary track is set)
+    into a 16kHz mono 16-bit PCM WAV for Whisper transcription.
+    """
+    if (
+        secondary_audio_stream_index is None
+        or int(secondary_audio_stream_index) == int(audio_stream_index)
+    ):
+        return extract_16k_mono_wav(
+            video_path=video_path,
+            wav_path=wav_path,
+            audio_stream_index=audio_stream_index,
+        )
+
+    import shutil
+    import tempfile
+
+    ffmpeg_bin, _ = ensure_ffmpeg_in_path()
+    wav_path = wav_path.resolve()
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    ctrl = get_active_controller()
+    check_cancelled("extract_audio", ctrl)
+    work_dir = Path(tempfile.mkdtemp(prefix="kliptakt_"))
+    if ctrl is not None:
+        ctrl.register_temp_dir(str(work_dir))
+    try:
+        temp_wav = work_dir / "speech_mix_16k.wav"
+        err_log = work_dir / "ffmpeg_err.log"
+        pri_idx = int(audio_stream_index)
+        sec_idx = int(secondary_audio_stream_index)
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(video_path.resolve()),
+            "-filter_complex",
+            f"[0:a:{pri_idx}][0:a:{sec_idx}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
+            "-map",
+            "[aout]",
+            "-vn",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            str(temp_wav),
+        ]
+        with open(err_log, "wb") as ef:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=ef,
+                creationflags=SUBPROCESS_FLAGS,
+            )
+            if ctrl is not None:
+                ctrl.register_proc(proc)
+            try:
+                ret = wait_proc_cancellable(
+                    proc,
+                    timeout_sec=900,
+                    stage="extract_audio",
+                    controller=ctrl,
+                )
+            except OperationCancelled:
+                raise
+            except subprocess.TimeoutExpired as exc:
+                err_tail = err_log.read_text(encoding="utf-8", errors="replace")[-1200:]
+                raise RuntimeError(
+                    f"FFmpeg dual-speech extraction timed out ({video_path.name}):\n{err_tail}"
+                ) from exc
+            finally:
+                if ctrl is not None:
+                    ctrl.unregister_proc(proc)
+
+        check_cancelled("extract_audio", ctrl)
+        if ret != 0 or not temp_wav.is_file():
+            err_tail = "\n".join(
+                err_log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+            )
+            raise RuntimeError(
+                f"FFmpeg dual-speech extraction failed ({video_path.name}):\n{err_tail}"
+            )
+        shutil.move(str(temp_wav), str(wav_path))
+        return wav_path
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if ctrl is not None and not work_dir.exists():
+            ctrl.unregister_temp_dir(str(work_dir))
+
+
 def load_wav_as_numpy(wav_path: Path) -> tuple[np.ndarray, int]:
     """Read 16kHz mono 16-bit PCM WAV directly into float32 NumPy array (bypasses PyAV)."""
     with wave.open(str(wav_path), "rb") as wf:

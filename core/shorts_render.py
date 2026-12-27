@@ -89,6 +89,21 @@ def _crop_x_expr(crop_x: float) -> str:
     return f"max(0\\,min(iw-1080\\,round(iw*{cx:.4f}-540)))"
 
 
+def _resolve_audio_streams(
+    audio_stream_indices: list[int] | None,
+    secondary_speech_track: int | None = None,
+) -> list[int]:
+    """Deduplicate 0-based audio stream indices and safely append optional secondary speech track."""
+    streams = list(
+        dict.fromkeys(int(i) for i in (audio_stream_indices or []) if int(i) >= 0)
+    )
+    if secondary_speech_track is not None:
+        sec_idx = int(secondary_speech_track)
+        if sec_idx >= 0 and sec_idx not in streams:
+            streams.append(sec_idx)
+    return streams
+
+
 def render_short_video(
     source_video: Path,
     clip: SelectedShortClip,
@@ -96,11 +111,13 @@ def render_short_video(
     output_mp4_path: Path,
     burn_subtitles: bool = True,
     audio_stream_indices: list[int] | None = None,
+    secondary_speech_track: int | None = None,
     reframe_shots: list[Any] | None = None,
     facecam_layout: Any | None = None,
 ) -> Path:
     """Cut clip (+0.5s end pad, max 59.8s), reframe 16:9 -> 9:16 (1080x1920),
-    mix selected audio streams into a single stereo track, and burn .ass subtitles.
+    mix selected audio streams (including optional 0-based secondary speech track) into a single
+    stereo track, and burn .ass subtitles.
     All intermediate files live inside a pure-ASCII temp directory to prevent
     Windows emoji/special-character FFmpeg crashes.
     """
@@ -111,9 +128,7 @@ def render_short_video(
     raw_duration = (clip.end_sec - clip.start_sec) + END_BREATHING_PAD_SEC
     duration_sec = min(59.8, round(max(1.0, raw_duration), 3))
 
-    unique_streams = list(
-        dict.fromkeys(int(i) for i in (audio_stream_indices or []) if int(i) >= 0)
-    )
+    unique_streams = _resolve_audio_streams(audio_stream_indices, secondary_speech_track)
     valid_shots = [s for s in (reframe_shots or []) if float(s.end_sec) > float(s.start_sec)]
 
     def _build_shot_filter_chain(src_label: str, idx: int, shot: Any, out_label: str) -> list[str]:
@@ -378,9 +393,10 @@ def render_montage_video(
     hits: list[Any],
     output_mp4_path: Path,
     audio_stream_indices: list[int] | None = None,
+    secondary_speech_track: int | None = None,
     tmp_dir: Path | None = None,
 ) -> Path:
-    """Render each montage micro-hit to 1080x1920 (mixed Game+Mic stereo, no music,
+    """Render each montage micro-hit to 1080x1920 (mixed Game+Mic[+Discord] stereo, no music,
     25-30ms afade) inside a pure-ASCII temp workspace and concatenate losslessly.
     """
     if not hits:
@@ -395,9 +411,7 @@ def render_montage_video(
         "crop=1080:1920:(iw-1080)/2:(ih-1920)/2,"
         "setsar=1"
     )
-    unique_streams = list(
-        dict.fromkeys(int(i) for i in (audio_stream_indices or []) if int(i) >= 0)
-    )
+    unique_streams = _resolve_audio_streams(audio_stream_indices, secondary_speech_track)
 
     ctrl = get_active_controller()
     check_cancelled("shorts_render", ctrl)

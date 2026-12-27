@@ -10,6 +10,12 @@ import numpy as np
 import pytest
 
 from core import logging_utils as log_utils
+from core.gemini_models import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_FALLBACK_MODELS,
+    GeminiAPIError,
+    build_gemini_candidate_models,
+)
 from core.ai_edit import (
     AIEditBlock,
     AIEditSelection,
@@ -366,7 +372,7 @@ def test_run_ai_edit_pipeline_orchestration(tmp_path: Path) -> None:
         summary = run_ai_edit_pipeline(vid, cfg)
 
     assert mock_an.call_args.kwargs["isolate_whisper_subprocess"] is True
-    assert (tmp_path / "cache" / "pipe_ai_edit_plan.json").is_file()
+    assert len(list((tmp_path / "cache").glob("pipe_*_ai_edit_plan.json"))) == 1
     assert mock_dv.call_count == 1
     assert mock_pr.call_count == 1
     assert summary["output_mode"] == "disable"
@@ -430,8 +436,8 @@ def test_select_drops_gemini_large_window_and_404_model_rotation(tmp_path: Path)
 
     def _gen(model, contents, config):
         calls.append(model)
-        if model == "gemini-2.5-flash":
-            raise _NotFoundErr("models/gemini-2.5-flash is no longer available")
+        if model == "gemini-custom-404":
+            raise _NotFoundErr("models/gemini-custom-404 is no longer available")
         resp = mock.MagicMock()
         resp.text = json.dumps({"drops": [{"id": 1, "reason": "filler"}]})
         return resp
@@ -444,7 +450,7 @@ def test_select_drops_gemini_large_window_and_404_model_rotation(tmp_path: Path)
         sel = select_drops_gemini(
             blocks,
             api_key="test-key",
-            model_name="gemini-2.5-flash",
+            model_name="gemini-custom-404",
             rate_limit_wait_sec=0.0,
         )
 
@@ -452,46 +458,118 @@ def test_select_drops_gemini_large_window_and_404_model_rotation(tmp_path: Path)
     assert sel.windows_total == 2
     assert sel.windows_processed == 2
     assert sel.windows_kept_failsafe == 0
-    assert "gemini-2.5-flash" in calls and "gemini-3.5-flash" in calls
+    assert "gemini-custom-404" in calls and DEFAULT_GEMINI_MODEL in calls
     log_txt = tmp_log.read_text(encoding="utf-8")
-    assert "gemini_model_unavailable model=gemini-2.5-flash" in log_txt
+    assert "gemini_model_unavailable model=gemini-custom-404" in log_txt
+    assert f"gemini_ok model={DEFAULT_GEMINI_MODEL}" in log_txt
 
 
-def test_select_drops_gemini_429_backoff_and_error_logging(tmp_path: Path) -> None:
+def test_select_drops_gemini_429_rotates_and_all_failed_raises(tmp_path: Path) -> None:
     blocks = [
         AIEditBlock(i, (i - 1) * 6.0, i * 6.0, f"text {i}", 12)
         for i in range(1, 11)
     ]
-    calls: list[str] = []
 
     class _RateLimitErr(Exception):
         code = 429
 
-    def _gen(model, contents, config):
-        calls.append(model)
-        raise _RateLimitErr("429 RESOURCE_EXHAUSTED quota exceeded")
+    # 1) First model hits 429 -> rotates to next fallback model and succeeds
+    rot_calls: list[str] = []
+
+    def _gen_rotate(model, contents, config):
+        rot_calls.append(model)
+        if model == DEFAULT_GEMINI_MODEL:
+            raise _RateLimitErr("429 RESOURCE_EXHAUSTED quota exceeded")
+        resp = mock.MagicMock()
+        resp.text = json.dumps({"drops": [{"id": 2, "reason": "filler"}]})
+        return resp
 
     tmp_log = tmp_path / "klipTakt.log"
     with (
         mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
-        mock.patch.dict(sys.modules, _make_fake_gemini_modules(_gen)),
-        mock.patch("core.ai_edit.select_drops_ollama") as mock_ollama,
+        mock.patch.dict(sys.modules, _make_fake_gemini_modules(_gen_rotate)),
     ):
-        sel = select_drops_gemini(
+        sel_ok = select_drops_gemini(
             blocks,
             api_key="test-key",
-            model_name="gemini-3.5-flash",
+            model_name=DEFAULT_GEMINI_MODEL,
+            rate_limit_wait_sec=0.0,
+        )
+    assert sel_ok.windows_processed == 1
+    assert sel_ok.dropped_ids == {2: "filler"}
+    assert rot_calls.count(DEFAULT_GEMINI_MODEL) == 2
+    assert GEMINI_FALLBACK_MODELS[1] in rot_calls
+
+    # 2) All fallback models hit 429 (0 windows solved) -> raises GeminiAPIError (no silent 0-cut)
+    all_calls: list[str] = []
+
+    def _gen_all_429(model, contents, config):
+        all_calls.append(model)
+        raise _RateLimitErr("429 RESOURCE_EXHAUSTED quota exceeded")
+
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch.dict(sys.modules, _make_fake_gemini_modules(_gen_all_429)),
+        mock.patch("core.ai_edit.select_drops_ollama") as mock_ollama,
+        pytest.raises(GeminiAPIError) as exc_info,
+    ):
+        select_drops_gemini(
+            blocks,
+            api_key="test-key",
+            model_name=DEFAULT_GEMINI_MODEL,
             rate_limit_wait_sec=0.0,
         )
 
     assert mock_ollama.call_count == 0
-    assert sel.engine == "gemini"
-    assert sel.windows_kept_failsafe == 1
-    assert "429" in sel.last_error
-    # Each fallback model should have been retried (attempt 1 + attempt 2)
-    assert calls.count("gemini-3.5-flash") == 2
+    assert exc_info.value.error_kind == "quota"
+    assert exc_info.value.locale_key == "error_gemini_quota"
+    assert all_calls.count(DEFAULT_GEMINI_MODEL) == 2
     log_txt = tmp_log.read_text(encoding="utf-8")
-    assert "gemini_429 model=gemini-3.5-flash" in log_txt
+    assert f"gemini_429 model={DEFAULT_GEMINI_MODEL}" in log_txt
+
+
+def test_select_drops_gemini_auth_401_403_fails_fast_without_rotation(tmp_path: Path) -> None:
+    blocks = [AIEditBlock(1, 0.0, 6.0, "Merhaba.", 5)]
+    calls: list[str] = []
+
+    class _AuthErr(Exception):
+        code = 403
+
+    def _gen_auth(model, contents, config):
+        calls.append(model)
+        raise _AuthErr("API key not valid. Please pass a valid API key.")
+
+    tmp_log = tmp_path / "klipTakt.log"
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch.dict(sys.modules, _make_fake_gemini_modules(_gen_auth)),
+        pytest.raises(GeminiAPIError) as exc_info,
+    ):
+        select_drops_gemini(
+            blocks,
+            api_key="bad-key",
+            model_name=DEFAULT_GEMINI_MODEL,
+            rate_limit_wait_sec=0.0,
+        )
+
+    assert exc_info.value.error_kind == "auth"
+    assert exc_info.value.locale_key == "error_gemini_auth"
+    # Must stop immediately on the very first call without rotating models
+    assert calls == [DEFAULT_GEMINI_MODEL]
+
+
+def test_shared_gemini_model_source_of_truth() -> None:
+    import inspect
+    from core import ai_edit as ai_mod
+    from core import shorts_ai as sh_mod
+
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+    assert "gemini-3.5-flash-lite" in GEMINI_FALLBACK_MODELS
+    assert "gemini-2.5-flash" in GEMINI_FALLBACK_MODELS
+    assert ai_mod.DEFAULT_GEMINI_MODEL == DEFAULT_GEMINI_MODEL
+    assert inspect.signature(sh_mod.select_clips_gemini).parameters["model_name"].default == DEFAULT_GEMINI_MODEL
+    assert build_gemini_candidate_models("gemini-custom")[0] == "gemini-custom"
+    assert build_gemini_candidate_models("gemini-2.5-flash").count("gemini-2.5-flash") == 1
 
 
 def test_macro_blocking_keeps_short_breaths_and_splits_long_pause(tmp_path: Path) -> None:

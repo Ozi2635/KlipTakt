@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -24,17 +24,21 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from core.ai_edit import DEFAULT_GEMINI_MODEL, GEMINI_MODEL_CHOICES
+from core.gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_MODEL_CHOICES
 from core.shorts_ai import check_ollama_status, detect_gpu_and_recommend, pull_ollama_model
-from ui import I18n, UserSettings
+from ui import APP_ICON_PATH, I18n, UserSettings
 
 
 class HardwareProbeThread(QThread):
     probed = Signal(dict, dict)
 
+    def __init__(self, ollama_url: str = "") -> None:
+        super().__init__()
+        self.ollama_url = ollama_url
+
     def run(self) -> None:
         gpu_info = detect_gpu_and_recommend()
-        ollama_info = check_ollama_status()
+        ollama_info = check_ollama_status(base_url=self.ollama_url)
         self.probed.emit(gpu_info, ollama_info)
 
 
@@ -71,6 +75,8 @@ class ShortsWizardDialog(QDialog):
         self._pull_thread: OllamaPullThread | None = None
 
         self.setWindowTitle(self.i18n.t("wizard_title"))
+        if APP_ICON_PATH.is_file():
+            self.setWindowIcon(QIcon(str(APP_ICON_PATH)))
         self.setMinimumWidth(640)
         self.setModal(True)
 
@@ -339,7 +345,7 @@ class ShortsWizardDialog(QDialog):
         self.btn_refresh_ollama.setEnabled(False)
         self.ollama_status_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
         self.ollama_status_lbl.setText(self.i18n.t("ollama_checking"))
-        self._probe_thread = HardwareProbeThread()
+        self._probe_thread = HardwareProbeThread(self.settings.ollama_url)
         self._probe_thread.probed.connect(self._on_hardware_probed)
         self._probe_thread.start()
 

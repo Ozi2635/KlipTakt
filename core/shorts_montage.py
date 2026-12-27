@@ -1334,6 +1334,7 @@ def build_montage_nle_plan(
         "ses_kanallari": {
             "mikrofon_kanal_no": int(tracks.get("mikrofon_kanal_no", 1)),
             "oyun_kanal_no": int(tracks.get("oyun_kanal_no", 1)),
+            "ikincil_konusma_kanal_no": tracks.get("ikincil_konusma_kanal_no"),
             "miks_kanal_no": tracks.get("miks_kanal_no"),
             "toplam_ses_akisi": len(tracks.get("kanallar") or []),
         },
@@ -1430,6 +1431,7 @@ def build_short_nle_plan(
         "ses_kanallari": {
             "mikrofon_kanal_no": int(tracks.get("mikrofon_kanal_no", 1)),
             "oyun_kanal_no": int(tracks.get("oyun_kanal_no", 1)),
+            "ikincil_konusma_kanal_no": tracks.get("ikincil_konusma_kanal_no"),
             "miks_kanal_no": tracks.get("miks_kanal_no"),
             "toplam_ses_akisi": len(tracks.get("kanallar") or []),
         },

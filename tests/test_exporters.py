@@ -485,3 +485,164 @@ def test_disabled_clips_sync_across_three_audio_tracks(tmp_path: Path) -> None:
     seq_markers = pr_root.findall("sequence/marker")
     assert seq_markers[1].findtext("name").startswith("[AI-Eleme]")
     assert seq_markers[1].findtext("comment") == "retake: duplicate intro"
+
+
+def test_shorts_render_secondary_speech_track_mapping_and_dedup(tmp_path: Path) -> None:
+    from core.shorts_ai import SelectedShortClip
+    from core.shorts_render import render_short_video
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, work_dir, label, cwd=None, timeout_sec=1800):
+        captured_cmds.append(list(cmd))
+        (work_dir / "out_final.mp4").write_bytes(b"mp4")
+
+    src = tmp_path / "src3.mp4"
+    src.write_bytes(b"v")
+    clip = SelectedShortClip("00:00:00", "00:00:10", 0.0, 10.0, "T", "D", "R")
+
+    with (
+        mock.patch("core.shorts_render.ensure_ffmpeg_in_path", return_value=("ffmpeg", "ffprobe")),
+        mock.patch("core.shorts_render._run_ffmpeg_safe", side_effect=_fake_run),
+    ):
+        # 1) With secondary_speech_track=2 -> mixes 3 streams [0:a:1][0:a:0][0:a:2]
+        render_short_video(
+            source_video=src,
+            clip=clip,
+            ass_subtitle_path=tmp_path / "missing.ass",
+            output_mp4_path=tmp_path / "out_3ch.mp4",
+            burn_subtitles=False,
+            audio_stream_indices=[1, 0],
+            secondary_speech_track=2,
+        )
+        # 2) With secondary_speech_track=None -> mixes only 2 streams [0:a:1][0:a:0]
+        render_short_video(
+            source_video=src,
+            clip=clip,
+            ass_subtitle_path=tmp_path / "missing.ass",
+            output_mp4_path=tmp_path / "out_2ch.mp4",
+            burn_subtitles=False,
+            audio_stream_indices=[1, 0],
+            secondary_speech_track=None,
+        )
+        # 3) Collision secondary_speech_track=0 (same as mic) -> safely ignored (still 2 inputs)
+        render_short_video(
+            source_video=src,
+            clip=clip,
+            ass_subtitle_path=tmp_path / "missing.ass",
+            output_mp4_path=tmp_path / "out_dup.mp4",
+            burn_subtitles=False,
+            audio_stream_indices=[1, 0],
+            secondary_speech_track=0,
+        )
+
+    fc_3ch = captured_cmds[0][captured_cmds[0].index("-filter_complex") + 1]
+    assert "[0:a:1][0:a:0][0:a:2]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]" in fc_3ch
+    assert "[aout]" in captured_cmds[0]
+
+    fc_2ch = captured_cmds[1][captured_cmds[1].index("-filter_complex") + 1]
+    assert "[0:a:1][0:a:0]amix=inputs=2:" in fc_2ch
+    assert "[0:a:2]" not in fc_2ch
+
+    fc_dup = captured_cmds[2][captured_cmds[2].index("-filter_complex") + 1]
+    assert "[0:a:1][0:a:0]amix=inputs=2:" in fc_dup
+
+
+def test_shorts_nle_xml_exports_third_discord_audio_track(tmp_path: Path) -> None:
+    from core.shorts_ai import SelectedShortClip
+    from core.shorts_montage import build_short_nle_plan
+    from exporters import detect_auxiliary_audio_tracks
+
+    video = tmp_path / "shorts_3ch.mp4"
+    video.write_bytes(b"v")
+    media_3 = {
+        "width": 1920,
+        "height": 1080,
+        "fps_num": 60,
+        "fps_den": 1,
+        "fps_float": 60.0,
+        "total_frames": 3600,
+        "duration_sec": 60.0,
+        "audio_sources": 3,
+        "audio_channels": 2,
+        "audio_rate": 48000,
+        "ses_kanallari": [
+            {"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000},
+            {"akis_indeksi": 1, "kanal_no": 2, "ad": "Game", "channels": 2, "sample_rate": 48000, "bit_rate": 192000},
+            {"akis_indeksi": 2, "kanal_no": 3, "ad": "Discord", "channels": 2, "sample_rate": 48000, "bit_rate": 128000},
+        ],
+    }
+    tracks = {
+        "mikrofon_kanal_no": 1,
+        "oyun_kanal_no": 2,
+        "ikincil_konusma_kanal_no": 3,
+        "miks_kanal_no": None,
+        "kanallar": media_3["ses_kanallari"],
+    }
+    clip = SelectedShortClip("00:00:05", "00:00:45", 5.0, 45.0, "Squad Moment", "Desc", "Reason")
+    plan = build_short_nle_plan(video, clip, tracks)
+    assert plan["ses_kanallari"]["ikincil_konusma_kanal_no"] == 3
+
+    with mock.patch("exporters.volumedetect_stream", side_effect=[(-18.0, -1.0), (-28.0, -6.0)]):
+        aux = detect_auxiliary_audio_tracks(video, media_3["ses_kanallari"], plan["ses_kanallari"])
+    assert [a["etiket_adi"] for a in aux] == ["Oyun", "Discord"]
+
+    wav2 = tmp_path / "game.wav"
+    wav3 = tmp_path / "discord.wav"
+    wav2.write_bytes(b"0" * 2048)
+    wav3.write_bytes(b"0" * 2048)
+    exported_aux = [
+        {
+            "asset_id": "r3",
+            "file_id": "file-aux-1",
+            "lane": -1,
+            "wav_path": wav2,
+            "fcpxml_uri": path_to_fcpxml_uri(wav2),
+            "premiere_uri": path_to_premiere_uri(wav2),
+            "channels": 2,
+            "sample_rate": 48000,
+            "kanal_no": 2,
+            "etiket_adi": "Oyun",
+            "audio_role": "effects",
+        },
+        {
+            "asset_id": "r4",
+            "file_id": "file-aux-2",
+            "lane": -2,
+            "wav_path": wav3,
+            "fcpxml_uri": path_to_fcpxml_uri(wav3),
+            "premiere_uri": path_to_premiere_uri(wav3),
+            "channels": 2,
+            "sample_rate": 48000,
+            "kanal_no": 3,
+            "etiket_adi": "Discord",
+            "audio_role": "dialogue",
+        },
+    ]
+
+    out_dv = tmp_path / "short_3ch.fcpxml"
+    with (
+        mock.patch("exporters.davinci_fcpxml.probe_timeline_media", return_value=media_3),
+        mock.patch("exporters.davinci_fcpxml.detect_auxiliary_audio_tracks", return_value=aux),
+        mock.patch("exporters.davinci_fcpxml.export_auxiliary_wavs", return_value=exported_aux),
+    ):
+        _, meta_dv = export_davinci_fcpxml(plan, out_dv, vertical_9x16=True)
+    assert meta_dv["connected_audio_clips"] == 2
+    dv_root = ET.fromstring(out_dv.read_text(encoding="utf-8").split("<!DOCTYPE fcpxml>\n", 1)[1])
+    lanes = [el.attrib["lane"] for el in dv_root.findall(".//spine/asset-clip/asset-clip")]
+    assert lanes == ["-1", "-2"]
+
+    out_pr = tmp_path / "short_3ch.xml"
+    with (
+        mock.patch("exporters.premiere_xml.probe_timeline_media", return_value=media_3),
+        mock.patch("exporters.premiere_xml.detect_auxiliary_audio_tracks", return_value=aux),
+        mock.patch("exporters.premiere_xml.export_auxiliary_wavs", return_value=exported_aux),
+    ):
+        _, meta_pr = export_premiere_xml(plan, out_pr, vertical_9x16=True)
+    assert meta_pr["audio_tracks"] == 3
+    pr_root = ET.fromstring(out_pr.read_text(encoding="utf-8").split("<!DOCTYPE xmeml>\n", 1)[1])
+    assert [t.attrib["MZ.TrackName"] for t in pr_root.findall("sequence/media/audio/track")] == [
+        "Mikrofon",
+        "Oyun",
+        "Discord",
+    ]
