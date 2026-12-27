@@ -40,6 +40,7 @@
      - *Story / Podcast*: Local AI (**Ollama** with custom `ollama_url` support and isolated subprocess VRAM cleanup), **Fast Mode (No AI)**, or **Google Gemini API**. Includes CPU **YuNet ONNX** Smart Reframing (`Center` / `Podcast` / `Split Facecam + Content ROI`, `0 MB GPU VRAM`).
      - *Action Montage*: Dynamic **Game Profile** selector (`Generic` for all games / `War Thunder` HUD kill-banner & vehicle detection) synced with Settings, using fixed 9:16 center framing.
    - **Full 3-Track (Discord) Shorts Parity**: Shares the exact 3-track Whisper cache, mixes Mic + Game + Discord into MP4 (`amix` + `alimiter`), and exports the 3rd audio track in DaVinci/Premiere Shorts XMLs.
+   - **GPU Hardware Encoding (`NVENC` / `AMF` / `QSV`) + Auto CPU Fallback**: Live 1-frame hardware probing (`h264_nvenc` → `h264_amf` → `h264_qsv` → `libx264`) cached per session with safe runtime fallback to `libx264` on non-cancelled GPU errors and an explicit `Auto (GPU Preferred)` / `CPU Only` toggle in Settings.
    - **5-Mode Output & HUD-Friendly `.ass` Subtitles**: Export `MP4 Only`, `MP4 + DaVinci`, `MP4 + Premiere`, `DaVinci Only`, or `Premiere Only`, with CJK character-wrap and Cyrillic/Latin font selection.
 
 4. **Overwrite Protection, 4-Card Settings & Headless Architecture**
@@ -63,7 +64,7 @@ KlipTakt/
 │   ├── shorts_montage.py   # Action Montage builder + pluggable GameDetector (generic / war_thunder)
 │   ├── smart_reframe.py    # Offline CPU YuNet Smart Reframe (Center / Podcast / Split Facecam + ROI)
 │   ├── subtitle_gen.py     # Vertical .ass subtitle builder (Chinese char-wrap & Cyrillic/Latin fonts)
-│   ├── shorts_render.py    # FFmpeg 16:9 -> 9:16 render + 3-track amix + .ass burn + .txt metadata
+│   ├── shorts_render.py    # FFmpeg 16:9 -> 9:16 render (NVENC/AMF/QSV + CPU fallback) + 3-track amix + .ass burn
 │   ├── cancellation.py     # Cooperative ProcessController & subprocess cleanup
 │   ├── logging_utils.py    # Unified UTC ISO-8601 diagnostic & crash logger
 │   └── models/             # Bundled MIT YuNet ONNX face detector (face_detection_yunet_2023mar.onnx)
@@ -108,7 +109,7 @@ pytest -v
 
 - **Kaba Kurgu**: Oyun/masaüstü sesi, mikrofon ve opsiyonel **3. kanal Discord/arkadaş sesini** (`Mic + Game + Discord`) algılar; çok pencereli otomatik dil algılamalı `faster-whisper` önbelleğini paylaşır ve DaVinci Resolve (`.fcpxml` v1.9) + Premiere Pro (`.xml` XMEML v5) çıktılarını senkron WAV'larla üretir.
 - **AI Kurgu**: Lokal AI (**Ollama**, özel `ollama_url` destekli) veya bulut **Google Gemini** (tek kaynak otomatik yedek model geçişi + `401/403` ve tam kota koruması) ile transkript tabanlı akıllı eleme yapar. Sıfır-kayıplı **Devre Dışı Bırak** (`disabled`) modu, özel kurgu notu, agresiflik tavanları (**%30 / %50 / %70**), çok kanallı ses aksiyon koruması ve senkron NLE seçicisi sunar.
-- **Shorts (9:16, 35–50 sn)**: **Anlatım** modunda çevrimdışı CPU **YuNet ONNX** Akıllı Kadraj (`Merkez / Podcast / Facecam + Content ROI`), **Montaj** modunda dinamik **Oyun Profili** (`Genel / War Thunder`) seçicisi sunar. 3. kanal Discord sesini hem ortak Whisper önbelleğinde hem MP4 miksajında hem de Shorts XML'lerinde eksiksiz destekler.
+- **Shorts (9:16, 35–50 sn)**: **Anlatım** modunda çevrimdışı CPU **YuNet ONNX** Akıllı Kadraj (`Merkez / Podcast / Facecam + Content ROI`), **Montaj** modunda dinamik **Oyun Profili** (`Genel / War Thunder`) seçicisi sunar. Canlı donanım algılamalı **GPU kodlama (`NVENC` / `AMF` / `QSV`) + çalışma anı `libx264` CPU fallback** ile hızlı render alır; 3. kanal Discord sesini ortak Whisper önbelleğinde, MP4 miksajında ve Shorts XML'lerinde eksiksiz destekler.
 - **Üzerine Yazma Koruması & 4 Kartlı Ayarlar**: Çıktı dosyaları eski dosyayı ezmeden otomatik numaralandırılır (`_2`, `_3`), `.cache` planları dosya parmak iziyle saklanır.
 - **Kurulum & Test**: `kurulum.bat` → `baslat.vbs`. Birim testler: `pip install -r requirements-dev.txt && pytest -v`.
 
@@ -121,7 +122,7 @@ pytest -v
 
 - **Rohschnitt**: Erkennt Spiel-/Systemaudio, Mikrofon und optional eine **3. Discord-/Sprachspur**, nutzt Mehr-Fenster-Spracherkennung (`faster-whisper`) mit gemeinsamem Cache und exportiert nach **DaVinci Resolve (`.fcpxml`)** & **Premiere Pro (`.xml`)** inklusive synchroner 48-kHz-WAVs.
 - **KI-Schnitt**: Transkriptbasierte Auswahl über **Ollama** (inkl. benutzerdefinierter `ollama_url`) oder **Google Gemini** (zentrale Fallback-Modellkette, sofortige `401/403`- & Kontingent-Meldungen), verlustfreier **Deaktivieren**-Modus (`disabled`), eigene Schnittnotiz, Schnittstärken (**30 % / 50 % / 70 %**) und automatischer Mehrspur-Actionschutz.
-- **Shorts (9:16)**: **Story**-Modus mit Offline-CPU-**YuNet-ONNX** Smart Framing (`Mitte / Podcast / Split Facecam + Content ROI`) und **Montage**-Modus mit dynamischem **Spielprofil** (`Allgemein / War Thunder`), voller 3-Spur-Discord-Unterstützung sowie automatischer Dateinummerierung (`_2`, `_3`) gegen Überschreiben.
+- **Shorts (9:16)**: **Story**-Modus mit Offline-CPU-**YuNet-ONNX** Smart Framing (`Mitte / Podcast / Split Facecam + Content ROI`) und **Montage**-Modus mit dynamischem **Spielprofil** (`Allgemein / War Thunder`), GPU-Hardware-Encoding (**`NVENC` / `AMF` / `QSV`** + automatischem `libx264`-CPU-Fallback), voller 3-Spur-Discord-Unterstützung sowie automatischer Dateinummerierung (`_2`, `_3`) gegen Überschreiben.
 - **Start & Tests**: `kurulum.bat` → `baslat.vbs`. Tests: `pip install -r requirements-dev.txt && pytest -v`.
 
 ---
@@ -133,7 +134,7 @@ pytest -v
 
 - **Черновой монтаж**: Определяет звук игры, микрофон и опциональную **3-ю дорожку Discord**, использует многооконное автоопределение языка (`faster-whisper`) с общим кэшем и экспортирует таймлайны **DaVinci Resolve (`.fcpxml`)** и **Premiere Pro (`.xml`)** с синхронными WAV.
 - **ИИ-монтаж**: Умная отборка по транскрипту через локальный **Ollama** (с поддержкой пользовательского `ollama_url`) или облачный **Google Gemini** (единая цепочка резервных моделей + явные ошибки `401/403` и квоты), режим без потерь **Отключить** (`disabled`), заметка для ИИ и пороги агрессивности (**30% / 50% / 70%**).
-- **Shorts (9:16)**: Режим **Рассказ** с офлайн CPU **YuNet ONNX** Smart Framing (`Центр / Подкаст / Facecam + Content ROI`) и режим **Монтаж** с динамическим **Профилем игры** (`Общий / War Thunder`), полной поддержкой 3-й дорожки Discord и автонумерацией (`_2`, `_3`) для защиты от перезаписи.
+- **Shorts (9:16)**: Режим **Рассказ** с офлайн CPU **YuNet ONNX** Smart Framing (`Центр / Подкаст / Facecam + Content ROI`) и режим **Монтаж** с динамическим **Профилем игры** (`Общий / War Thunder`), аппаратным GPU-кодированием (**`NVENC` / `AMF` / `QSV`** + авто-fallback на `libx264`), полной поддержкой 3-й дорожки Discord и автонумерацией (`_2`, `_3`) для защиты от перезаписи.
 - **Запуск и тесты**: `kurulum.bat` → `baslat.vbs`. Тесты: `pip install -r requirements-dev.txt && pytest -v`.
 
 ---
@@ -145,7 +146,7 @@ pytest -v
 
 - **多音轨粗剪**：自动识别游戏音轨、麦克风与可选 **第 3 轨 Discord 语音**，支持多窗口自动语言识别与跨模块共享 `faster-whisper` 转录缓存，导出 **DaVinci Resolve (`.fcpxml`)** 与 **Premiere Pro (`.xml`)** 时间线及同步 48 kHz WAV。
 - **AI 剪辑**：支持本地 **Ollama**（支持自定义 `ollama_url`）与云端 **Google Gemini**（统一备用模型自动切换及 `401/403`、配额错误明确提示）；提供无损 **禁用片段**（`disabled`）模式、自定义剪辑备注、**30% / 50% / 70%** 剔除上限以及多音轨音频动作保护。
-- **Shorts（9:16 竖屏）**：**故事模式**内置离线纯 CPU **YuNet ONNX** 智能构图（居中 / 播客 / 分屏摄像头 + Content ROI），**混剪模式**提供动态 **游戏配置**（通用 / War Thunder），完整支持第 3 轨 Discord 混音/XML 与自动编号（`_2`、`_3`）防覆盖保护。
+- **Shorts（9:16 竖屏）**：**故事模式**内置离线纯 CPU **YuNet ONNX** 智能构图（居中 / 播客 / 分屏摄像头 + Content ROI），**混剪模式**提供动态 **游戏配置**（通用 / War Thunder），支持自动探测 **GPU 硬件编码（`NVENC` / `AMF` / `QSV`）+ 运行时 `libx264` CPU 回退**、第 3 轨 Discord 混音/XML 以及自动编号（`_2`、`_3`）防覆盖保护。
 - **启动与测试**：Windows 下运行 `kurulum.bat` → `baslat.vbs`。单元测试：`pip install -r requirements-dev.txt && pytest -v`。
 
 ---
@@ -156,7 +157,7 @@ pytest -v
 - [x] **Multi-Track A3 (Discord / Friend Voice) Roles**: Full 3-track support across Rough Cut, AI Edit, and Shorts (shared Whisper cache, MP4 mixing, and NLE XML tracks).
 - [x] **Transcript-Based AI Edit Mode**: Windowed Ollama & Gemini smart cutting with lossless `Disable` mode, custom edit notes, and automatic fallback.
 - [ ] **Visual Kill / Action Protection for AI Edit (v1.4)**: VLM/visual action guard alongside multi-track audio protection.
-- [ ] **Hardware NVENC / AMF / QSV Encoding Toggle**: Optional GPU-accelerated H.264/HEVC encoding for faster batch Shorts rendering.
+- [x] **Hardware NVENC / AMF / QSV Encoding Toggle**: Live hardware-probed GPU H.264 acceleration (`NVENC` / `AMF` / `QSV`) with automatic runtime `libx264` CPU fallback and Settings toggle.
 - [ ] **Animated Word-by-Word Karaoke Subtitles**: Optional active-word highlight tags (`\k` / color pop) in `.ass` subtitle styles.
 - [ ] **macOS & Linux Launcher Scripts**: Native `install.sh` and `.desktop` / `.app` wrappers alongside Windows `kurulum.bat`.
 - [ ] **Batch Watch-Folder Queue**: Background queue processing across multiple recordings overnight.

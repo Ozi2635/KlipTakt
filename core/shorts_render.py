@@ -21,9 +21,152 @@ from core.cancellation import (
     get_active_controller,
     wait_proc_cancellable,
 )
+from core.logging_utils import append_diag_log
 from core.shorts_ai import SelectedShortClip
 
 END_BREATHING_PAD_SEC = 0.5
+
+GPU_ENCODER_CANDIDATES: tuple[str, ...] = ("h264_nvenc", "h264_amf", "h264_qsv")
+CPU_ENCODER: str = "libx264"
+VALID_VIDEO_ENCODER_MODES: tuple[str, ...] = ("auto", "cpu")
+
+_probed_auto_encoder: str | None = None
+
+
+def reset_video_encoder_cache() -> None:
+    """Clear the cached auto-detected hardware video encoder (for tests or re-probing)."""
+    global _probed_auto_encoder
+    _probed_auto_encoder = None
+
+
+def _probe_single_encoder(
+    ffmpeg_bin: str,
+    encoder_name: str,
+    timeout_sec: float = 3.5,
+) -> bool:
+    """Run a 1-frame 256x256 synthetic lavfi null encode to verify real hardware availability."""
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.1:r=30",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder_name,
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_sec,
+            check=False,
+            creationflags=SUBPROCESS_FLAGS,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def resolve_shorts_video_encoder(
+    video_encoder: str = "auto",
+    ffmpeg_bin: str | None = None,
+) -> str:
+    """Resolve active H.264 encoder for Shorts rendering ('auto' probes GPU once per session, 'cpu' forces libx264)."""
+    global _probed_auto_encoder
+
+    mode = str(video_encoder or "auto").strip().lower()
+    if mode == "cpu":
+        append_diag_log(f"Shorts video kodlayıcı: {CPU_ENCODER} (CPU)")
+        return CPU_ENCODER
+
+    if _probed_auto_encoder is not None:
+        return _probed_auto_encoder
+
+    ff_bin = ffmpeg_bin
+    if not ff_bin:
+        try:
+            ff_bin, _ = ensure_ffmpeg_in_path()
+        except Exception:
+            ff_bin = ""
+
+    chosen = CPU_ENCODER
+    if ff_bin:
+        for candidate in GPU_ENCODER_CANDIDATES:
+            if _probe_single_encoder(ff_bin, candidate):
+                chosen = candidate
+                break
+
+    _probed_auto_encoder = chosen
+    hw_tag = "CPU" if chosen == CPU_ENCODER else "GPU"
+    append_diag_log(f"Shorts video kodlayıcı: {chosen} ({hw_tag})")
+    return chosen
+
+
+def build_video_encoder_args(encoder_name: str) -> list[str]:
+    """Build encoder-specific FFmpeg video codec flags (never leaks -crf into GPU encoders)."""
+    enc = str(encoder_name or CPU_ENCODER).strip().lower()
+    if enc == "h264_nvenc":
+        return [
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-cq",
+            "20",
+            "-b:v",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    if enc == "h264_amf":
+        return [
+            "-c:v",
+            "h264_amf",
+            "-quality",
+            "balanced",
+            "-rc",
+            "cqp",
+            "-qp_i",
+            "20",
+            "-qp_p",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    if enc == "h264_qsv":
+        return [
+            "-c:v",
+            "h264_qsv",
+            "-preset",
+            "medium",
+            "-global_quality",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    return [
+        "-c:v",
+        CPU_ENCODER,
+        "-preset",
+        "medium",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+    ]
 
 
 def _run_ffmpeg_safe(
@@ -114,6 +257,7 @@ def render_short_video(
     secondary_speech_track: int | None = None,
     reframe_shots: list[Any] | None = None,
     facecam_layout: Any | None = None,
+    video_encoder: str = "auto",
 ) -> Path:
     """Cut clip (+0.5s end pad, max 59.8s), reframe 16:9 -> 9:16 (1080x1920),
     mix selected audio streams (including optional 0-based secondary speech track) into a single
@@ -122,6 +266,7 @@ def render_short_video(
     Windows emoji/special-character FFmpeg crashes.
     """
     ffmpeg_bin, _ = ensure_ffmpeg_in_path()
+    active_encoder = resolve_shorts_video_encoder(video_encoder, ffmpeg_bin=ffmpeg_bin)
     output_mp4_path = output_mp4_path.resolve()
     output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -320,38 +465,54 @@ def render_short_video(
             else:
                 cmd.extend(["-vf", vf_expr])
 
-        cmd.extend(
-            [
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                "20",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-movflags",
-                "+faststart",
-                "-avoid_negative_ts",
-                "make_zero",
-                str(temp_out),
-            ]
-        )
+        audio_and_tail = [
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            "-avoid_negative_ts",
+            "make_zero",
+            str(temp_out),
+        ]
+        full_cmd = [*cmd, *build_video_encoder_args(active_encoder), *audio_and_tail]
 
-        _run_ffmpeg_safe(
-            cmd,
-            work_dir=work_dir,
-            label=output_mp4_path.name,
-            cwd=work_dir if use_ass else None,
-        )
+        try:
+            _run_ffmpeg_safe(
+                full_cmd,
+                work_dir=work_dir,
+                label=output_mp4_path.name,
+                cwd=work_dir if use_ass else None,
+            )
+        except OperationCancelled:
+            raise
+        except Exception as gpu_err:
+            if active_encoder == CPU_ENCODER or (ctrl is not None and ctrl.is_cancelled):
+                check_cancelled("shorts_render", ctrl)
+                raise
+            check_cancelled("shorts_render", ctrl)
+            err_head = str(gpu_err).splitlines()[0][:160]
+            append_diag_log(
+                f"shorts_encoder_fallback from={active_encoder} to={CPU_ENCODER} "
+                f"clip={output_mp4_path.name} err={err_head}"
+            )
+            try:
+                if temp_out.exists():
+                    temp_out.unlink()
+            except OSError:
+                pass
+            cpu_cmd = [*cmd, *build_video_encoder_args(CPU_ENCODER), *audio_and_tail]
+            _run_ffmpeg_safe(
+                cpu_cmd,
+                work_dir=work_dir,
+                label=f"{output_mp4_path.name} [CPU fallback]",
+                cwd=work_dir if use_ass else None,
+            )
         check_cancelled("shorts_render", ctrl)
         if not temp_out.is_file():
             raise RuntimeError(f"FFmpeg did not produce output MP4 ({output_mp4_path.name})")
@@ -395,6 +556,7 @@ def render_montage_video(
     audio_stream_indices: list[int] | None = None,
     secondary_speech_track: int | None = None,
     tmp_dir: Path | None = None,
+    video_encoder: str = "auto",
 ) -> Path:
     """Render each montage micro-hit to 1080x1920 (mixed Game+Mic[+Discord] stereo, no music,
     25-30ms afade) inside a pure-ASCII temp workspace and concatenate losslessly.
@@ -403,6 +565,7 @@ def render_montage_video(
         raise ValueError("At least one montage hit is required.")
 
     ffmpeg_bin, _ = ensure_ffmpeg_in_path()
+    active_encoder = resolve_shorts_video_encoder(video_encoder, ffmpeg_bin=ffmpeg_bin)
     output_mp4_path = output_mp4_path.resolve()
     output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -420,88 +583,104 @@ def render_montage_video(
         ctrl.register_temp_dir(str(work_dir))
         ctrl.register_in_progress_file(str(output_mp4_path))
     try:
-        seg_paths: list[Path] = []
-        for idx, hit in enumerate(hits, start=1):
-            check_cancelled("shorts_render", ctrl)
-            s_sec = max(0.0, float(hit.start_sec))
-            e_sec = float(hit.end_sec)
-            dur_sec = max(0.5, round(e_sec - s_sec, 3))
-            seg_path = work_dir / f"seg_{idx:02d}.mp4"
+        def _encode_all_segments(enc_name: str) -> list[Path]:
+            paths: list[Path] = []
+            for idx, hit in enumerate(hits, start=1):
+                check_cancelled("shorts_render", ctrl)
+                s_sec = max(0.0, float(hit.start_sec))
+                e_sec = float(hit.end_sec)
+                dur_sec = max(0.5, round(e_sec - s_sec, 3))
+                seg_path = work_dir / f"seg_{idx:02d}.mp4"
 
-            cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-ss",
-                f"{s_sec:.3f}",
-                "-i",
-                str(source_video.resolve()),
-                "-t",
-                f"{dur_sec:.3f}",
-            ]
-            fade_out_st = max(0.0, round(dur_sec - 0.030, 3))
-            afade_expr = (
-                f"afade=t=in:st=0:d=0.025,afade=t=out:st={fade_out_st:.3f}:d=0.030"
-            )
-            if len(unique_streams) >= 2:
-                v_chain = f"[0:v:0]{vf_expr}[vout]"
-                a_inputs = "".join(f"[0:a:{i}]" for i in unique_streams)
-                a_chain = (
-                    f"{a_inputs}amix=inputs={len(unique_streams)}:duration=longest:"
-                    f"dropout_transition=0:normalize=0,alimiter=limit=0.95,{afade_expr}[aout]"
-                )
-                cmd.extend(
-                    [
-                        "-filter_complex",
-                        f"{v_chain};{a_chain}",
-                        "-map",
-                        "[vout]",
-                        "-map",
-                        "[aout]",
-                    ]
-                )
-            elif len(unique_streams) == 1:
-                cmd.extend(
-                    [
-                        "-vf",
-                        vf_expr,
-                        "-af",
-                        afade_expr,
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        f"0:a:{unique_streams[0]}?",
-                    ]
-                )
-            else:
-                cmd.extend(["-vf", vf_expr, "-af", afade_expr])
-
-            cmd.extend(
-                [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "medium",
-                    "-crf",
-                    "20",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    "-avoid_negative_ts",
-                    "make_zero",
-                    str(seg_path),
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    f"{s_sec:.3f}",
+                    "-i",
+                    str(source_video.resolve()),
+                    "-t",
+                    f"{dur_sec:.3f}",
                 ]
+                fade_out_st = max(0.0, round(dur_sec - 0.030, 3))
+                afade_expr = (
+                    f"afade=t=in:st=0:d=0.025,afade=t=out:st={fade_out_st:.3f}:d=0.030"
+                )
+                if len(unique_streams) >= 2:
+                    v_chain = f"[0:v:0]{vf_expr}[vout]"
+                    a_inputs = "".join(f"[0:a:{i}]" for i in unique_streams)
+                    a_chain = (
+                        f"{a_inputs}amix=inputs={len(unique_streams)}:duration=longest:"
+                        f"dropout_transition=0:normalize=0,alimiter=limit=0.95,{afade_expr}[aout]"
+                    )
+                    cmd.extend(
+                        [
+                            "-filter_complex",
+                            f"{v_chain};{a_chain}",
+                            "-map",
+                            "[vout]",
+                            "-map",
+                            "[aout]",
+                        ]
+                    )
+                elif len(unique_streams) == 1:
+                    cmd.extend(
+                        [
+                            "-vf",
+                            vf_expr,
+                            "-af",
+                            afade_expr,
+                            "-map",
+                            "0:v:0",
+                            "-map",
+                            f"0:a:{unique_streams[0]}?",
+                        ]
+                    )
+                else:
+                    cmd.extend(["-vf", vf_expr, "-af", afade_expr])
+
+                cmd.extend(build_video_encoder_args(enc_name))
+                cmd.extend(
+                    [
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "2",
+                        "-avoid_negative_ts",
+                        "make_zero",
+                        str(seg_path),
+                    ]
+                )
+                _run_ffmpeg_safe(cmd, work_dir=work_dir, label=f"seg_{idx:02d}.mp4")
+                if not seg_path.is_file():
+                    raise RuntimeError(f"FFmpeg montage segment missing: seg_{idx:02d}.mp4")
+                paths.append(seg_path)
+            return paths
+
+        try:
+            seg_paths = _encode_all_segments(active_encoder)
+        except OperationCancelled:
+            raise
+        except Exception as gpu_err:
+            if active_encoder == CPU_ENCODER or (ctrl is not None and ctrl.is_cancelled):
+                check_cancelled("shorts_render", ctrl)
+                raise
+            check_cancelled("shorts_render", ctrl)
+            err_head = str(gpu_err).splitlines()[0][:160]
+            append_diag_log(
+                f"shorts_encoder_fallback from={active_encoder} to={CPU_ENCODER} "
+                f"clip={output_mp4_path.name} err={err_head}"
             )
-            _run_ffmpeg_safe(cmd, work_dir=work_dir, label=f"seg_{idx:02d}.mp4")
-            if not seg_path.is_file():
-                raise RuntimeError(f"FFmpeg montage segment missing: seg_{idx:02d}.mp4")
-            seg_paths.append(seg_path)
+            for old_seg in work_dir.glob("seg_*.mp4"):
+                try:
+                    old_seg.unlink()
+                except OSError:
+                    pass
+            seg_paths = _encode_all_segments(CPU_ENCODER)
 
         concat_list = work_dir / "concat.txt"
         lines = [f"file '{p.name}'" for p in seg_paths]

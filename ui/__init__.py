@@ -23,6 +23,7 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 SUPPORTED_UI_LANGS = ("tr", "en", "de", "ru", "zh")
 VALID_EDITOR_FORMATS: tuple[str, ...] = ("davinci", "premiere", "both")
 VALID_MONTAGE_GAME_PROFILES: tuple[str, ...] = ("generic", "war_thunder")
+VALID_SHORTS_VIDEO_ENCODERS: tuple[str, ...] = ("auto", "cpu")
 WHISPER_MODEL_CHOICES: tuple[str, ...] = ("large-v3", "medium", "small", "base")
 DEFAULT_GEMINI_UI_MODELS: tuple[str, ...] = GEMINI_MODEL_CHOICES
 DEFAULT_OLLAMA_UI_MODELS: tuple[str, ...] = (
@@ -46,6 +47,12 @@ def normalize_montage_game_profile(code: str | None) -> str:
     """Normalize Shorts Action Montage game profile to ('generic', 'war_thunder')."""
     clean = str(code or "").strip().lower()
     return clean if clean in VALID_MONTAGE_GAME_PROFILES else "generic"
+
+
+def normalize_shorts_video_encoder(code: str | None) -> str:
+    """Normalize Shorts H.264 encoder preference to ('auto', 'cpu')."""
+    clean = str(code or "").strip().lower()
+    return clean if clean in VALID_SHORTS_VIDEO_ENCODERS else "auto"
 
 
 def resolve_shorts_middle_card_mode(shorts_style: str | None) -> str:
@@ -259,6 +266,7 @@ class UserSettings:
     montage_game_profile: str = "generic"  # "generic" | "war_thunder"
     framing_mode: str = "center"  # "center" | "podcast" | "split_facecam"
     shorts_output_mode: str = "mp4_davinci"  # "mp4_only" | "mp4_davinci" | "mp4_premiere" | "davinci_only" | "premiere_only"
+    shorts_video_encoder: str = "auto"  # "auto" | "cpu"
     ollama_model: str = "qwen2.5:7b"
     ollama_url: str = "http://127.0.0.1:11434"
     whisper_model: str = "large-v3"

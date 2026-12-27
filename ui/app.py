@@ -73,6 +73,7 @@ from ui import (
     UserSettings,
     normalize_editor_format,
     normalize_montage_game_profile,
+    normalize_shorts_video_encoder,
     resolve_ai_action_guard_state,
     resolve_ai_status_badge,
     resolve_shorts_middle_card_mode,
@@ -178,6 +179,9 @@ class ProcessingWorker(QThread):
                     game_track=self.game_track,
                     secondary_speech_track=self.secondary_speech_track,
                     model_name=self.settings.whisper_model,
+                    video_encoder=normalize_shorts_video_encoder(
+                        self.settings.shorts_video_encoder
+                    ),
                 )
                 result = run_rough_cut_pipeline(
                     video_path=self.video_path,
@@ -209,6 +213,9 @@ class ProcessingWorker(QThread):
                     game_track=self.game_track,
                     secondary_speech_track=self.secondary_speech_track,
                     model_name=self.settings.whisper_model,
+                    video_encoder=normalize_shorts_video_encoder(
+                        self.settings.shorts_video_encoder
+                    ),
                 )
                 result = run_shorts_pipeline(
                     video_path=self.video_path,

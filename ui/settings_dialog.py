@@ -46,6 +46,7 @@ from ui import (
     get_analysis_cache_stats,
     normalize_editor_format,
     normalize_montage_game_profile,
+    normalize_shorts_video_encoder,
 )
 from ui.shorts_wizard import ShortsWizardDialog
 
@@ -147,6 +148,18 @@ class SettingsDialog(QDialog):
         btn_browse.clicked.connect(self._on_browse_output)
         out_row.addWidget(btn_browse)
         form_gen.addRow(self.i18n.t("lbl_output_dir"), out_row)
+
+        self.combo_shorts_encoder = QComboBox()
+        self.combo_shorts_encoder.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.combo_shorts_encoder.addItem(self.i18n.t("shorts_enc_auto"), "auto")
+        self.combo_shorts_encoder.addItem(self.i18n.t("shorts_enc_cpu"), "cpu")
+        self._select_combo_data(
+            self.combo_shorts_encoder,
+            normalize_shorts_video_encoder(self.settings.shorts_video_encoder),
+        )
+        form_gen.addRow(self.i18n.t("lbl_shorts_video_encoder"), self.combo_shorts_encoder)
 
         card_gen.addLayout(form_gen)
 
@@ -624,6 +637,9 @@ class SettingsDialog(QDialog):
         self.settings.framing_mode = str(self.combo_framing_mode.currentData() or "center")
         self.settings.shorts_output_mode = str(
             self.combo_shorts_output.currentData() or "mp4_davinci"
+        )
+        self.settings.shorts_video_encoder = normalize_shorts_video_encoder(
+            self.combo_shorts_encoder.currentData()
         )
         self.settings.initial_prompt = self.edit_initial_prompt.text().strip()
         self.settings.subtitle_margin_v = int(self.sp_margin_v.value())

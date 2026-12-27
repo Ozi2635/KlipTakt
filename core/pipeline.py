@@ -89,6 +89,7 @@ class RoughCutConfig:
     game_track: int | None = None
     secondary_speech_track: int | None = None
     model_name: str = "large-v3"
+    video_encoder: str = "auto"  # "auto" | "cpu"
     use_cache: bool = True
 
 
@@ -113,6 +114,7 @@ class ShortsConfig:
     game_track: int | None = None
     secondary_speech_track: int | None = None
     model_name: str = "large-v3"
+    video_encoder: str = "auto"  # "auto" | "cpu"
 
 
 def _emit(
@@ -383,6 +385,7 @@ def run_shorts_pipeline(
                                 audio_stream_indices=[game_stream_idx, mic_stream_idx],
                                 secondary_speech_track=sec_stream_idx,
                                 tmp_dir=tmp_path,
+                                video_encoder=config.video_encoder,
                             )
                             created_files.append(out_mp4.name)
                             mp4_count += 1
@@ -622,6 +625,7 @@ def run_shorts_pipeline(
                             audio_stream_indices=[game_stream_idx, mic_stream_idx],
                             secondary_speech_track=sec_stream_idx,
                             reframe_shots=reframe_shots,
+                            video_encoder=config.video_encoder,
                         )
                         created_files.append(out_mp4.name)
                         mp4_count += 1
