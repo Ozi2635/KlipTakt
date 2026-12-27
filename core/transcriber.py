@@ -353,6 +353,69 @@ def build_transcript_cache_path(
     return CACHE_DIR / f"transcript_{digest}.json"
 
 
+def detect_language_multiwindow(
+    model: Any,
+    audio_array: np.ndarray,
+    sample_rate: int = 16000,
+) -> str | None:
+    """Vote spoken language across up to 3 active-speech 30s windows (early/mid/late thirds).
+    Prevents silent/humming intros from tricking faster-whisper's default first-30s auto-detect.
+    """
+    if not hasattr(model, "detect_language") or len(audio_array) == 0:
+        return None
+
+    win_samples = 30 * sample_rate
+    total_len = len(audio_array)
+    chunks: list[np.ndarray] = []
+
+    if total_len <= win_samples:
+        chunks.append(audio_array)
+    else:
+        sub_len = max(sample_rate, 5 * sample_rate)
+        for third_idx in range(3):
+            t_start = (total_len * third_idx) // 3
+            t_end = (total_len * (third_idx + 1)) // 3
+            if t_end <= t_start:
+                continue
+            best_pos = -1
+            best_rms = 0.0
+            for pos in range(t_start, max(t_start + 1, t_end - sub_len + 1), sub_len):
+                seg = audio_array[pos : min(t_end, pos + sub_len)]
+                if seg.size == 0:
+                    continue
+                rms = float(np.sqrt(np.mean(seg * seg)))
+                if rms > best_rms:
+                    best_rms = rms
+                    best_pos = pos
+            if best_pos < 0 or best_rms < 1e-3:
+                continue
+            center = best_pos + sub_len // 2
+            c_start = max(0, min(total_len - win_samples, center - win_samples // 2))
+            chunks.append(audio_array[c_start : c_start + win_samples])
+
+    if not chunks:
+        return None
+
+    scores: dict[str, float] = {}
+    for chunk in chunks:
+        try:
+            res = model.detect_language(chunk)
+        except Exception:
+            continue
+        if isinstance(res, tuple) and len(res) >= 2:
+            lang = str(res[0] or "").strip().lower()
+            try:
+                prob = float(res[1])
+            except (TypeError, ValueError):
+                prob = 0.0
+            if lang and prob > 0.0:
+                scores[lang] = scores.get(lang, 0.0) + prob
+
+    if not scores:
+        return None
+    return max(scores.items(), key=lambda item: item[1])[0]
+
+
 class WhisperTranscriber:
     """Shared faster-whisper wrapper with automatic runtime fallback from CUDA float16 to CPU int8."""
 
@@ -414,9 +477,14 @@ class WhisperTranscriber:
         ) -> tuple[list[TranscriptSegment], Any]:
             check_cancelled("transcribe")
             model = self._get_model()
+            eff_lang = lang_arg
+            if eff_lang is None and len(audio_work) > 35 * 16000:
+                voted_lang = detect_language_multiwindow(model, audio_work)
+                if voted_lang:
+                    eff_lang = voted_lang
             seg_iter, info = model.transcribe(
                 audio_work,
-                language=lang_arg,
+                language=eff_lang,
                 task="transcribe",
                 initial_prompt=prompt_arg,
                 word_timestamps=True,

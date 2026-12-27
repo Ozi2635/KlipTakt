@@ -127,6 +127,8 @@ def export_premiere_xml(
                 "end": timeline_cursor + dur_frames,
                 "label": label,
                 "reason": reason,
+                "disabled": bool(raw_clip.get("disabled", False)),
+                "drop_reason": str(raw_clip.get("drop_reason") or "").strip(),
                 "crop_x": raw_clip.get("crop_x"),
                 "layout_type": raw_clip.get("layout_type"),
                 "content_box": raw_clip.get("content_box"),
@@ -225,7 +227,7 @@ def export_premiere_xml(
         ci = ET.SubElement(v1_track, "clipitem", {"id": f"clipitem-v1-{idx}"})
         ET.SubElement(ci, "masterclipid").text = "masterclip-video-main"
         ET.SubElement(ci, "name").text = f"Clip {idx:03d} [{c['label']}]"
-        ET.SubElement(ci, "enabled").text = "TRUE"
+        ET.SubElement(ci, "enabled").text = "FALSE" if c["disabled"] else "TRUE"
         ET.SubElement(ci, "duration").text = str(total_frames)
         _append_rate(ci, timebase, is_ntsc)
         ET.SubElement(ci, "start").text = str(c["start"])
@@ -354,8 +356,13 @@ def export_premiere_xml(
                 ET.SubElement(val_el, "vert").text = "0"
 
         mk = ET.SubElement(ci, "marker")
-        ET.SubElement(mk, "comment").text = c["reason"]
-        ET.SubElement(mk, "name").text = _short_marker_name(c["label"], c["reason"])
+        if c["disabled"]:
+            mk_reason = c["drop_reason"] or c["reason"] or "AI-Eleme"
+            ET.SubElement(mk, "comment").text = mk_reason
+            ET.SubElement(mk, "name").text = _short_marker_name("AI-Eleme", mk_reason)
+        else:
+            ET.SubElement(mk, "comment").text = c["reason"]
+            ET.SubElement(mk, "name").text = _short_marker_name(c["label"], c["reason"])
         ET.SubElement(mk, "in").text = str(c["in"])
         ET.SubElement(mk, "out").text = "-1"
 
@@ -385,7 +392,7 @@ def export_premiere_xml(
             ci2 = ET.SubElement(v2_track, "clipitem", {"id": f"clipitem-v2-{idx}"})
             ET.SubElement(ci2, "masterclipid").text = "masterclip-video-main"
             ET.SubElement(ci2, "name").text = f"Clip {idx:03d} [Facecam V2]"
-            ET.SubElement(ci2, "enabled").text = "TRUE"
+            ET.SubElement(ci2, "enabled").text = "FALSE" if c["disabled"] else "TRUE"
             ET.SubElement(ci2, "duration").text = str(total_frames)
             _append_rate(ci2, timebase, is_ntsc)
             ET.SubElement(ci2, "start").text = str(c["start"])
@@ -462,7 +469,7 @@ def export_premiere_xml(
         )
         ET.SubElement(ci, "masterclipid").text = "masterclip-video-main"
         ET.SubElement(ci, "name").text = f"Clip {idx:03d} [Audio 1]"
-        ET.SubElement(ci, "enabled").text = "TRUE"
+        ET.SubElement(ci, "enabled").text = "FALSE" if c["disabled"] else "TRUE"
         ET.SubElement(ci, "duration").text = str(total_frames)
         _append_rate(ci, timebase, is_ntsc)
         ET.SubElement(ci, "start").text = str(c["start"])
@@ -502,7 +509,7 @@ def export_premiere_xml(
             )
             ET.SubElement(ci, "masterclipid").text = master_id
             ET.SubElement(ci, "name").text = f"Clip {idx:03d} [{aux['etiket_adi']}]"
-            ET.SubElement(ci, "enabled").text = "TRUE"
+            ET.SubElement(ci, "enabled").text = "FALSE" if c["disabled"] else "TRUE"
             ET.SubElement(ci, "duration").text = str(total_frames)
             _append_rate(ci, timebase, is_ntsc)
             ET.SubElement(ci, "start").text = str(c["start"])
@@ -536,8 +543,13 @@ def export_premiere_xml(
     # Sequence-level timeline ruler markers
     for c in valid_clips:
         smk = ET.SubElement(sequence, "marker")
-        ET.SubElement(smk, "comment").text = c["reason"]
-        ET.SubElement(smk, "name").text = _short_marker_name(c["label"], c["reason"])
+        if c["disabled"]:
+            smk_reason = c["drop_reason"] or c["reason"] or "AI-Eleme"
+            ET.SubElement(smk, "comment").text = smk_reason
+            ET.SubElement(smk, "name").text = _short_marker_name("AI-Eleme", smk_reason)
+        else:
+            ET.SubElement(smk, "comment").text = c["reason"]
+            ET.SubElement(smk, "name").text = _short_marker_name(c["label"], c["reason"])
         ET.SubElement(smk, "in").text = str(c["start"])
         ET.SubElement(smk, "out").text = "-1"
 

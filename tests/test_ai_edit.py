@@ -1,0 +1,710 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import types as pytypes
+from unittest import mock
+
+import numpy as np
+import pytest
+
+from core import logging_utils as log_utils
+from core.ai_edit import (
+    AIEditBlock,
+    AIEditSelection,
+    _SYSTEM_PROMPT,
+    _apply_dialogue_island_guard,
+    _build_window_prompt,
+    _enforce_drop_cap,
+    _resolve_overlap_votes,
+    build_ai_edit_blocks,
+    build_ai_edit_plan,
+    select_drops_gemini,
+    select_drops_ollama,
+)
+from core.audio_analyzer import analyze_action_peaks
+from core.pipeline import AIEditConfig, run_ai_edit_pipeline
+from core.rough_cut import analyze_video_for_rough_cut
+from core.transcriber import (
+    TranscriptResult,
+    TranscriptSegment,
+    WordTimestamp,
+    detect_language_multiwindow,
+)
+
+
+def _make_words(
+    start_sec: float,
+    count: int,
+    step: float = 0.45,
+    end_punct: str = ".",
+) -> list[dict]:
+    words: list[dict] = []
+    t = start_sec
+    for i in range(count):
+        txt = f"kelime{i + 1}"
+        if i == count - 1 and end_punct:
+            txt += end_punct
+        words.append(
+            {
+                "kelime": txt,
+                "baslangic": round(t, 3),
+                "bitis": round(t + step * 0.85, 3),
+                "olasilik": 0.95,
+            }
+        )
+        t += step
+    return words
+
+
+def _make_analysis(
+    video_path: Path,
+    duration_sec: float,
+    words: list[dict],
+    mic_track: int = 1,
+    game_track: int = 2,
+    peak_secs: set[int] | None = None,
+) -> dict:
+    peaks = peak_secs or set()
+    rows = []
+    for s in range(int(duration_sec) + 1):
+        is_peak = s in peaks
+        rows.append(
+            {
+                "saniye": s,
+                "peak_100ms_dbfs": -8.0 if is_peak else -48.0,
+                "rms_dbfs": -14.0 if is_peak else -52.0,
+                "aksiyon_piki": is_peak,
+            }
+        )
+    return {
+        "video_adi": video_path.name,
+        "video_yolu": str(video_path),
+        "video_bilgisi": {"sure_sn": duration_sec, "fps": 60.0, "genislik": 1920, "yukseklik": 1080},
+        "ses_kanallari": {
+            "mikrofon_kanal_no": mic_track,
+            "oyun_kanal_no": game_track,
+            "ikincil_konusma_kanal_no": None,
+            "miks_kanal_no": None,
+            "kanallar": [{"kanal_no": 1}, {"kanal_no": 2}] if mic_track != game_track else [{"kanal_no": 1}],
+        },
+        "transkript": {"dil": "tr", "kelimeler": words, "segmentler": []},
+        "oyun_enerji": {
+            "saniye_bazli": rows,
+            "yuzdelikler": {"peak_100ms_dbfs": {"p90": -25.0}, "rms_dbfs": {"p90": -30.0}},
+        },
+    }
+
+
+def _fake_http_response(payload: dict | str) -> mock.MagicMock:
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    cm = mock.MagicMock()
+    cm.read.return_value = raw.encode("utf-8")
+    cm.__enter__.return_value = cm
+    cm.__exit__.return_value = False
+    return cm
+
+
+def test_build_ai_edit_blocks_multitrack_and_singletrack(tmp_path: Path) -> None:
+    vid = tmp_path / "demo.mp4"
+    # 3 distinct speech passages separated by pauses, plus a silent peak at 45..47s
+    words = (
+        _make_words(0.0, 14, step=0.45)
+        + _make_words(8.0, 42, step=0.40, end_punct="")
+        + _make_words(30.0, 12, step=0.45)
+    )
+    analysis_multi = _make_analysis(vid, 60.0, words, mic_track=1, game_track=2, peak_secs={10, 45, 46, 47})
+    blocks_multi = build_ai_edit_blocks(analysis_multi)
+
+    assert blocks_multi
+    assert [b.block_id for b in blocks_multi] == list(range(1, len(blocks_multi) + 1))
+    speech_multi = [b for b in blocks_multi if b.has_speech]
+    locked_multi = [b for b in blocks_multi if b.locked_action]
+    assert all(b.duration_sec <= 28.6 for b in speech_multi)
+    assert all(b.word_count <= 90 for b in speech_multi)
+    assert any(b.action_level == "high" for b in speech_multi)
+    assert len(locked_multi) == 1
+    # 5.5s pre-roll before peak at 45s -> 39.5s; 2.5s post-roll after peak end 48s -> 50.5s
+    assert locked_multi[0].start_sec == pytest.approx(39.5)
+    assert locked_multi[0].end_sec == pytest.approx(50.5)
+
+    # Single-track pre-cut MP4: game_track == mic_track disables both LOCKED_ACTION and action:high
+    analysis_single = _make_analysis(vid, 60.0, words, mic_track=1, game_track=1, peak_secs={10, 45, 46, 47})
+    blocks_single = build_ai_edit_blocks(analysis_single)
+    assert not any(b.locked_action for b in blocks_single)
+    assert all(b.action_level == "low" for b in blocks_single)
+
+
+def test_locked_action_protected_even_when_llm_drops_it() -> None:
+    blocks = [
+        AIEditBlock(1, 0.0, 6.0, "Giris cumlesi.", 10, locked_action=False, action_level="low", has_speech=True),
+        AIEditBlock(2, 6.5, 14.5, "[LOCKED: GAME ACTION]", 0, locked_action=True, action_level="high", has_speech=False),
+        AIEditBlock(3, 15.0, 21.0, "Eh yani sey.", 8, locked_action=False, action_level="low", has_speech=True),
+        AIEditBlock(4, 21.5, 29.5, "Sonuc degerlendirmesi.", 12, locked_action=False, action_level="low", has_speech=True),
+    ]
+    fake_body = {
+        "message": {
+            "content": json.dumps(
+                {"drops": [{"id": 2, "reason": "dead_air"}, {"id": 3, "reason": "filler"}]}
+            )
+        }
+    }
+    captured_payloads: list[dict] = []
+
+    def _fake_urlopen(req, timeout=240):
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _fake_http_response(fake_body)
+
+    with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        sel = select_drops_ollama(blocks, aggressiveness="balanced")
+
+    assert 2 not in sel.dropped_ids
+    assert sel.dropped_ids == {3: "filler"}
+    assert captured_payloads[0]["options"]["num_ctx"] == 8192
+    assert captured_payloads[0]["keep_alive"] == 0
+    assert "LOCKED: GAME ACTION" in captured_payloads[0]["messages"][1]["content"]
+
+
+def test_overlap_resolution_later_retake_wins_else_keep() -> None:
+    votes = {
+        1: ["filler", "retake"],   # later retake wins
+        2: [None, "retake"],       # later retake wins
+        3: ["filler", None],       # disagreement, not retake -> keep
+        4: [None, "filler"],       # disagreement, not retake -> keep
+        5: ["dead_air", "filler"], # unanimous drop -> keep latest reason
+        6: ["off_topic"],          # single window vote -> drop
+    }
+    resolved = _resolve_overlap_votes(votes)
+    assert resolved == {1: "retake", 2: "retake", 5: "filler", 6: "off_topic"}
+
+
+def test_drop_cap_profiles_and_priority_restore() -> None:
+    # 10 unlocked speech blocks x 10s = 100s total
+    blocks = [
+        AIEditBlock(i, (i - 1) * 10.0, i * 10.0, f"blk {i}", 15, locked_action=False, action_level="high" if i == 1 else "low")
+        for i in range(1, 11)
+    ]
+    all_drops = {
+        1: "retake",     # high action -> restored FIRST despite retake
+        2: "off_topic",
+        3: "dead_air",
+        4: "filler",
+        5: "filler",
+        6: "user_note",
+        7: "retake",
+        8: "retake",
+        9: "retake",
+    }
+
+    light_drops, light_restored = _enforce_drop_cap(blocks, all_drops, "light")
+    assert len(light_drops) <= 3  # 30% of 100s
+    assert 1 not in light_drops and 2 not in light_drops and 3 not in light_drops
+    assert light_restored >= 6
+
+    bal_drops, bal_restored = _enforce_drop_cap(blocks, all_drops, "balanced")
+    assert len(bal_drops) <= 5  # 50% of 100s
+    assert 1 not in bal_drops
+    assert bal_restored >= 4
+
+    strict_drops, strict_restored = _enforce_drop_cap(blocks, all_drops, "strict")
+    assert len(strict_drops) <= 7  # 70% of 100s
+    assert 1 not in strict_drops
+    assert strict_restored >= 2
+
+
+def test_window_anomaly_rejection_and_failsafe_timeout_and_json_error() -> None:
+    blocks = [
+        AIEditBlock(i, (i - 1) * 6.0, i * 6.0, f"text {i}", 12)
+        for i in range(1, 11)
+    ]
+    # Window 1 tries to drop 9/10 blocks (90% > 85%) -> rejected
+    anomaly_resp = {
+        "message": {"content": json.dumps({"drops": [{"id": i, "reason": "filler"} for i in range(1, 10)]})}
+    }
+    with mock.patch("urllib.request.urlopen", return_value=_fake_http_response(anomaly_resp)):
+        sel_anom = select_drops_ollama(blocks, aggressiveness="strict", window_size=35)
+    assert sel_anom.anomaly_windows_rejected == 1
+    assert sel_anom.windows_processed == 0
+    assert sel_anom.dropped_ids == {}
+
+    # Timeout -> fail-safe keep
+    with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+        sel_to = select_drops_ollama(blocks, window_size=35)
+    assert sel_to.windows_kept_failsafe == 1
+    assert sel_to.dropped_ids == {}
+
+    # Invalid JSON -> fail-safe keep
+    bad_json_resp = {"message": {"content": "{not valid json"}}
+    with mock.patch("urllib.request.urlopen", return_value=_fake_http_response(bad_json_resp)):
+        sel_bad = select_drops_ollama(blocks, window_size=35)
+    assert sel_bad.windows_kept_failsafe == 1
+    assert sel_bad.dropped_ids == {}
+
+
+def test_build_ai_edit_plan_merge_cut_and_disable_modes(tmp_path: Path) -> None:
+    vid = tmp_path / "rec.mp4"
+    analysis = _make_analysis(vid, 40.0, [], mic_track=1, game_track=2)
+    blocks = [
+        AIEditBlock(1, 0.0, 5.0, "Bir.", 10),
+        AIEditBlock(2, 5.5, 10.0, "Iki.", 10),     # gap 0.5 <= 1.2 -> merges with #1
+        AIEditBlock(3, 10.4, 16.0, "Uff sey.", 8), # dropped
+        AIEditBlock(4, 16.5, 22.0, "Dort.", 10),
+    ]
+    sel = AIEditSelection(blocks=blocks, dropped_ids={3: "filler"}, windows_total=1, windows_processed=1)
+
+    cut_path = tmp_path / "rec_cut_plan.json"
+    cut_plan = build_ai_edit_plan(analysis, sel, cut_path, output_mode="cut", merge_gap=1.2)
+    assert cut_path.is_file()
+    assert len(cut_plan["klipler"]) == 2
+    assert all(not c["disabled"] for c in cut_plan["klipler"])
+
+    dis_path = tmp_path / "rec_dis_plan.json"
+    dis_plan = build_ai_edit_plan(analysis, sel, dis_path, output_mode="disable", merge_gap=1.2)
+    assert dis_path.is_file()
+    # Silent gaps are omitted; ONLY LLM-dropped speech blocks appear as disabled=True
+    assert len(dis_plan["klipler"]) == 3
+    assert [c["disabled"] for c in dis_plan["klipler"]] == [False, True, False]
+    assert dis_plan["klipler"][1]["etiket"] == "AI-Eleme"
+    assert "filler" in dis_plan["klipler"][1]["drop_reason"]
+
+
+def test_rough_cut_isolate_whisper_subprocess_flag(tmp_path: Path) -> None:
+    vid = tmp_path / "subproc.mp4"
+    vid.write_bytes(b"v")
+    fake_probe = {
+        "video": {"sure_sn": 20.0, "fps": 60.0, "genislik": 1920, "yukseklik": 1080},
+        "ses_akislari": [{"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic"}],
+    }
+    fake_tracks = {
+        "mikrofon_kanal_no": 1,
+        "oyun_kanal_no": 1,
+        "mikrofon_indeks": 0,
+        "oyun_indeks": 0,
+        "ikincil_konusma_indeks": None,
+        "ikincil_konusma_kanal_no": None,
+        "miks_kanal_no": None,
+        "kanallar": [{"kanal_no": 1}],
+    }
+    fake_tr = TranscriptResult(
+        video_name=vid.name,
+        duration_sec=20.0,
+        language="tr",
+        language_probability=0.99,
+        model="large-v3",
+        device="cuda",
+        segments=[
+            TranscriptSegment(1, 0.0, 4.0, "Merhaba dunya.", [WordTimestamp("Merhaba", 0.0, 1.0, 0.99)]),
+        ],
+        checked_with_retry=True,
+    )
+
+    def _fake_popen(cmd, stdout=None, stderr=None, creationflags=0):
+        # Create expected mic_16k.wav output path from ffmpeg args
+        Path(cmd[-1]).write_bytes(b"RIFF")
+        p = mock.MagicMock()
+        p.poll.return_value = 0
+        p.returncode = 0
+        return p
+
+    with (
+        mock.patch("core.rough_cut.CACHE_DIR", tmp_path / "cache"),
+        mock.patch("core.rough_cut.probe_media", return_value=fake_probe),
+        mock.patch("core.rough_cut.detect_audio_tracks", return_value=fake_tracks),
+        mock.patch("core.rough_cut.ensure_ffmpeg_in_path", return_value=("ffmpeg", "ffprobe")),
+        mock.patch("core.rough_cut.subprocess.Popen", side_effect=_fake_popen),
+        mock.patch("core.rough_cut.wait_proc_cancellable", return_value=0),
+        mock.patch("core.rough_cut.load_wav_as_numpy", return_value=(np.zeros(16000, dtype=np.float32), 16000)),
+        mock.patch("core.rough_cut.analyze_mic_silences", return_value={"sessizlik_araliklari": []}),
+        mock.patch("core.rough_cut.analyze_action_peaks", return_value={"saniye_bazli": [], "yuzdelikler": {}}),
+        mock.patch("core.rough_cut.transcribe_in_subprocess", return_value=fake_tr) as mock_sub,
+        mock.patch("core.rough_cut.WhisperTranscriber") as mock_inproc,
+    ):
+        cache_path, data = analyze_video_for_rough_cut(
+            vid,
+            use_cache=False,
+            isolate_whisper_subprocess=True,
+        )
+
+    assert mock_sub.call_count == 1
+    assert mock_inproc.call_count == 0
+    assert cache_path.is_file()
+    assert data["transkript"]["dil"] == "tr"
+
+
+def test_run_ai_edit_pipeline_orchestration(tmp_path: Path) -> None:
+    vid = tmp_path / "pipe.mp4"
+    vid.write_bytes(b"v")
+    out_dir = tmp_path / "out"
+    words = _make_words(0.0, 12, step=0.45) + _make_words(8.0, 12, step=0.45)
+    analysis = _make_analysis(vid, 20.0, words, mic_track=1, game_track=2)
+
+    cfg = AIEditConfig(
+        output_dir=out_dir,
+        aggressiveness="balanced",
+        output_mode="disable",
+        ai_engine="ollama",
+        export_format="both",
+    )
+
+    def _fake_select(blocks, **kwargs):
+        return AIEditSelection(
+            blocks=blocks,
+            dropped_ids={blocks[-1].block_id: "filler"} if len(blocks) > 1 else {},
+            windows_total=1,
+            windows_processed=1,
+            engine="ollama",
+        )
+
+    with (
+        mock.patch("core.pipeline.CACHE_DIR", tmp_path / "cache"),
+        mock.patch("core.pipeline.analyze_video_for_rough_cut", return_value=(tmp_path / "a.json", analysis)) as mock_an,
+        mock.patch("core.pipeline.run_ai_block_selection", side_effect=_fake_select),
+        mock.patch("core.pipeline.export_davinci_fcpxml") as mock_dv,
+        mock.patch("core.pipeline.export_premiere_xml") as mock_pr,
+    ):
+        summary = run_ai_edit_pipeline(vid, cfg)
+
+    assert mock_an.call_args.kwargs["isolate_whisper_subprocess"] is True
+    assert (tmp_path / "cache" / "pipe_ai_edit_plan.json").is_file()
+    assert mock_dv.call_count == 1
+    assert mock_pr.call_count == 1
+    assert summary["output_mode"] == "disable"
+    assert summary["windows_processed"] == 1
+
+
+def _make_fake_gemini_modules(generate_fn):
+    class _FakeBaseModel:
+        pass
+
+    class _FakeHttpOptions:
+        def __init__(self, timeout=None):
+            self.timeout = timeout
+
+    class _FakeGenConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            return generate_fn(model, contents, config)
+
+    class _FakeClient:
+        def __init__(self, api_key, http_options=None):
+            self.api_key = api_key
+            self.http_options = http_options
+            self.models = _FakeModels()
+
+    fake_pydantic = pytypes.ModuleType("pydantic")
+    fake_pydantic.BaseModel = _FakeBaseModel
+    fake_pydantic.Field = lambda **kwargs: None
+
+    fake_types = pytypes.ModuleType("google.genai.types")
+    fake_types.HttpOptions = _FakeHttpOptions
+    fake_types.GenerateContentConfig = _FakeGenConfig
+
+    fake_genai = pytypes.ModuleType("google.genai")
+    fake_genai.Client = _FakeClient
+    fake_genai.types = fake_types
+
+    fake_google = pytypes.ModuleType("google")
+    fake_google.genai = fake_genai
+
+    return {
+        "pydantic": fake_pydantic,
+        "google": fake_google,
+        "google.genai": fake_genai,
+        "google.genai.types": fake_types,
+    }
+
+
+def test_select_drops_gemini_large_window_and_404_model_rotation(tmp_path: Path) -> None:
+    blocks = [
+        AIEditBlock(i, (i - 1) * 6.0, i * 6.0, f"text {i}", 12)
+        for i in range(1, 441)
+    ]
+    calls: list[str] = []
+
+    class _NotFoundErr(Exception):
+        code = 404
+
+    def _gen(model, contents, config):
+        calls.append(model)
+        if model == "gemini-2.5-flash":
+            raise _NotFoundErr("models/gemini-2.5-flash is no longer available")
+        resp = mock.MagicMock()
+        resp.text = json.dumps({"drops": [{"id": 1, "reason": "filler"}]})
+        return resp
+
+    tmp_log = tmp_path / "klipTakt.log"
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch.dict(sys.modules, _make_fake_gemini_modules(_gen)),
+    ):
+        sel = select_drops_gemini(
+            blocks,
+            api_key="test-key",
+            model_name="gemini-2.5-flash",
+            rate_limit_wait_sec=0.0,
+        )
+
+    assert sel.engine == "gemini"
+    assert sel.windows_total == 2
+    assert sel.windows_processed == 2
+    assert sel.windows_kept_failsafe == 0
+    assert "gemini-2.5-flash" in calls and "gemini-3.5-flash" in calls
+    log_txt = tmp_log.read_text(encoding="utf-8")
+    assert "gemini_model_unavailable model=gemini-2.5-flash" in log_txt
+
+
+def test_select_drops_gemini_429_backoff_and_error_logging(tmp_path: Path) -> None:
+    blocks = [
+        AIEditBlock(i, (i - 1) * 6.0, i * 6.0, f"text {i}", 12)
+        for i in range(1, 11)
+    ]
+    calls: list[str] = []
+
+    class _RateLimitErr(Exception):
+        code = 429
+
+    def _gen(model, contents, config):
+        calls.append(model)
+        raise _RateLimitErr("429 RESOURCE_EXHAUSTED quota exceeded")
+
+    tmp_log = tmp_path / "klipTakt.log"
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch.dict(sys.modules, _make_fake_gemini_modules(_gen)),
+        mock.patch("core.ai_edit.select_drops_ollama") as mock_ollama,
+    ):
+        sel = select_drops_gemini(
+            blocks,
+            api_key="test-key",
+            model_name="gemini-3.5-flash",
+            rate_limit_wait_sec=0.0,
+        )
+
+    assert mock_ollama.call_count == 0
+    assert sel.engine == "gemini"
+    assert sel.windows_kept_failsafe == 1
+    assert "429" in sel.last_error
+    # Each fallback model should have been retried (attempt 1 + attempt 2)
+    assert calls.count("gemini-3.5-flash") == 2
+    log_txt = tmp_log.read_text(encoding="utf-8")
+    assert "gemini_429 model=gemini-3.5-flash" in log_txt
+
+
+def test_macro_blocking_keeps_short_breaths_and_splits_long_pause(tmp_path: Path) -> None:
+    vid = tmp_path / "macro.mp4"
+    # Breath gap of 1.8s (< 2.5s) MUST stay in the same block; 3.2s gap MUST split
+    words = (
+        _make_words(0.0, 6, step=0.45, end_punct=".")
+        + _make_words(4.5, 6, step=0.45, end_punct=".")  # gap ~1.8s < 2.5s
+        + _make_words(10.5, 6, step=0.45, end_punct=".") # gap ~3.3s >= 2.5s
+    )
+    analysis = _make_analysis(vid, 20.0, words, mic_track=1, game_track=2)
+    blocks = build_ai_edit_blocks(analysis)
+    assert len(blocks) == 2
+    assert blocks[0].word_count == 12
+    assert blocks[1].word_count == 6
+
+
+def test_disable_omits_silent_gaps_and_bridges_by_profile(tmp_path: Path) -> None:
+    vid = tmp_path / "bridge.mp4"
+    # Two kept blocks separated by a 3.0s silent gap + dropped speech block + trailing silence
+    analysis = _make_analysis(vid, 40.0, [], mic_track=1, game_track=2)
+    blocks = [
+        AIEditBlock(1, 0.0, 5.0, "Birinci.", 4),
+        AIEditBlock(2, 8.0, 12.0, "Ikinci.", 4),  # gap = 3.0s
+        AIEditBlock(3, 18.0, 22.0, "Eh sey.", 2), # dropped speech
+    ]
+    sel = AIEditSelection(blocks=blocks, dropped_ids={3: "filler"}, windows_total=1, windows_processed=1)
+
+    # light (4.5s) and balanced (3.5s) bridge the 3.0s gap into 1 active clip; no silent gap clips
+    for agg in ("light", "balanced"):
+        plan = build_ai_edit_plan(analysis, sel, tmp_path / f"{agg}.json", output_mode="disable", aggressiveness=agg)
+        assert not any(c["drop_reason"] == "Kontrol: Sessiz Oyun" for c in plan["klipler"])
+        assert [c["disabled"] for c in plan["klipler"]] == [False, True]
+        assert plan["klipler"][0]["block_ids"] == [1, 2]
+
+    # strict (2.0s) keeps the 3.0s gap split (2 separate active clips + 1 disabled dropped block)
+    strict_plan = build_ai_edit_plan(analysis, sel, tmp_path / "strict.json", output_mode="disable", aggressiveness="strict")
+    assert not any(c["drop_reason"] == "Kontrol: Sessiz Oyun" for c in strict_plan["klipler"])
+    assert [c["disabled"] for c in strict_plan["klipler"]] == [False, False, True]
+
+
+def test_locked_action_preroll_clamped_to_speech(tmp_path: Path) -> None:
+    vid = tmp_path / "preroll.mp4"
+    words = _make_words(0.0, 10, step=0.5)  # speech ends ~4.925s
+    # Peak at 7s: raw pre-roll 7 - 5.5 = 1.5s must clamp to speech end (~4.925s)
+    analysis = _make_analysis(vid, 20.0, words, mic_track=1, game_track=2, peak_secs={7})
+    blocks = build_ai_edit_blocks(analysis)
+    locked = [b for b in blocks if b.locked_action]
+    assert len(locked) == 1
+    assert locked[0].start_sec >= blocks[0].end_sec
+    assert locked[0].end_sec == pytest.approx(10.5)
+
+
+def test_speech_padding_and_humming_filler_prompt(tmp_path: Path) -> None:
+    assert "ta ra ra" in _SYSTEM_PROMPT and "dı rı rı" in _SYSTEM_PROMPT and "filler" in _SYSTEM_PROMPT
+    vid = tmp_path / "pad.mp4"
+    analysis = _make_analysis(vid, 40.0, [], mic_track=1, game_track=2)
+    blocks = [AIEditBlock(1, 10.0, 15.0, "Merhaba arkadaslar.", 2)]
+    sel = AIEditSelection(blocks=blocks, dropped_ids={}, windows_total=1, windows_processed=1)
+
+    cut_plan = build_ai_edit_plan(analysis, sel, tmp_path / "p_cut.json", output_mode="cut")
+    assert cut_plan["klipler"][0]["start_sec"] == pytest.approx(9.55)
+    assert cut_plan["klipler"][0]["end_sec"] == pytest.approx(15.55)
+
+    dis_plan = build_ai_edit_plan(analysis, sel, tmp_path / "p_dis.json", output_mode="disable")
+    assert dis_plan["klipler"][0]["start_sec"] == pytest.approx(9.55)
+    assert dis_plan["klipler"][0]["end_sec"] == pytest.approx(15.55)
+
+
+def test_dialogue_island_guard_and_prompt_clarifications() -> None:
+    blocks = [
+        AIEditBlock(1, 0.0, 10.0, "Giris.", 15, has_speech=True),
+        AIEditBlock(2, 10.5, 18.5, "Tekil off topic.", 12, has_speech=True),  # 8s < 15s -> restored
+        AIEditBlock(3, 19.0, 29.0, "Devam.", 15, has_speech=True),
+        AIEditBlock(4, 29.5, 35.5, "Tekil retake.", 8, has_speech=True),     # exempt -> stays dropped
+        AIEditBlock(5, 36.0, 46.0, "Devam 2.", 15, has_speech=True),
+        AIEditBlock(6, 46.5, 55.5, "Ardisik 1.", 14, has_speech=True),       # 2-block run -> stays dropped
+        AIEditBlock(7, 56.0, 65.0, "Ardisik 2.", 14, has_speech=True),
+        AIEditBlock(8, 65.5, 75.5, "Son.", 15, has_speech=True),
+    ]
+    drops = {2: "off_topic", 4: "retake", 6: "off_topic", 7: "dead_air"}
+    guarded = _apply_dialogue_island_guard(blocks, drops)
+    assert 2 not in guarded
+    assert guarded[4] == "retake"
+    assert guarded[6] == "off_topic" and guarded[7] == "dead_air"
+
+    prompt = _build_window_prompt(blocks[:2], aggressiveness="balanced", edit_note="Aracı anlattığım yerleri atma")
+    assert "Max ~50%" in prompt
+    assert "MUST BE KEPT" in prompt
+
+
+def test_rolling_transient_delta_and_speaker_source_tags(tmp_path: Path) -> None:
+    sr = 16000
+    t = np.linspace(0, 30, 30 * sr, endpoint=False, dtype=np.float32)
+    # Constant loud aircraft engine hum (~ -18 dBFS) + sharp 150ms cannon/explosion burst at 15s
+    engine = 0.14 * np.sin(2 * np.pi * 120.0 * t)
+    burst_start = 15 * sr
+    engine[burst_start : burst_start + int(0.15 * sr)] += 0.70 * np.sin(
+        2 * np.pi * 600.0 * t[: int(0.15 * sr)]
+    )
+    energy = analyze_action_peaks(engine, sample_rate=sr)
+    sec15 = energy["saniye_bazli"][15]
+    assert "local_baseline_db" in sec15 and "transient_delta_db" in sec15
+    assert sec15["transient_delta_db"] >= 9.0
+    assert sec15["aksiyon_piki"] is True
+
+    # Speaker source tags appear when mic_sessizlikler + ikincil_sessizlikler exist
+    vid = tmp_path / "spk.mp4"
+    words = _make_words(0.0, 4, step=0.45) + _make_words(10.0, 4, step=0.45) + _make_words(20.0, 4, step=0.45)
+    an = _make_analysis(vid, 30.0, words, mic_track=1, game_track=2)
+    an["mic_sessizlikler"] = {"araliklar": [{"baslangic": 8.0, "bitis": 18.0}]}
+    an["ikincil_sessizlikler"] = {"araliklar": [{"baslangic": 0.0, "bitis": 8.0}]}
+    blocks_tagged = build_ai_edit_blocks(an)
+    assert [b.speaker_source for b in blocks_tagged] == ["mic", "discord", "both"]
+
+    # Legacy cache without those fields omits tags silently
+    an_legacy = _make_analysis(vid, 30.0, words, mic_track=1, game_track=2)
+    blocks_legacy = build_ai_edit_blocks(an_legacy)
+    assert all(b.speaker_source == "" for b in blocks_legacy)
+
+
+def test_multiwindow_language_vote_and_cache_language_guard(tmp_path: Path) -> None:
+    sr = 16000
+    audio = np.zeros(120 * sr, dtype=np.float32)
+    # Quiet/humming intro (first 30s), strong active speech in mid and late thirds
+    audio[45 * sr : 75 * sr] = 0.25
+    audio[90 * sr : 115 * sr] = 0.25
+
+    class _FakeModel:
+        def __init__(self):
+            self.calls = 0
+
+        def detect_language(self, chunk):
+            self.calls += 1
+            return ("tr", 0.96, [])
+
+    mdl = _FakeModel()
+    voted = detect_language_multiwindow(mdl, audio, sample_rate=sr)
+    assert voted == "tr"
+    assert mdl.calls == 2  # silent first third skipped, mid + late thirds voted
+
+    # analyze_video_for_rough_cut must ignore cached 'en' analysis when language='tr' is requested
+    vid = tmp_path / "lang_guard.mp4"
+    vid.write_bytes(b"v")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    fake_probe = {
+        "video": {"sure_sn": 20.0, "fps": 60.0, "genislik": 1920, "yukseklik": 1080},
+        "ses_akislari": [{"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic"}],
+    }
+    fake_tracks = {
+        "mikrofon_kanal_no": 1,
+        "oyun_kanal_no": 1,
+        "mikrofon_indeks": 0,
+        "oyun_indeks": 0,
+        "ikincil_konusma_indeks": None,
+        "ikincil_konusma_kanal_no": None,
+        "miks_kanal_no": None,
+        "kanallar": [{"kanal_no": 1}],
+    }
+    fake_tr = TranscriptResult(
+        video_name=vid.name,
+        duration_sec=20.0,
+        language="tr",
+        language_probability=0.99,
+        model="large-v3",
+        device="cpu",
+        segments=[TranscriptSegment(1, 0.0, 3.0, "Merhaba", [WordTimestamp("Merhaba", 0.0, 1.0, 0.99)])],
+        checked_with_retry=True,
+    )
+
+    def _fake_popen(cmd, stdout=None, stderr=None, creationflags=0):
+        Path(cmd[-1]).write_bytes(b"RIFF")
+        p = mock.MagicMock()
+        p.poll.return_value = 0
+        p.returncode = 0
+        return p
+
+    with mock.patch("core.rough_cut.CACHE_DIR", cache_dir):
+        from core.rough_cut import build_analysis_cache_path
+
+        stale_path = build_analysis_cache_path(vid, mic_track=1, game_track=1, language="tr", model_name="large-v3")
+        stale_path.write_text(
+            json.dumps({"video_adi": vid.name, "transkript": {"dil": "en", "kelimeler": [], "segmentler": []}}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch("core.rough_cut.probe_media", return_value=fake_probe),
+            mock.patch("core.rough_cut.detect_audio_tracks", return_value=fake_tracks),
+            mock.patch("core.rough_cut.ensure_ffmpeg_in_path", return_value=("ffmpeg", "ffprobe")),
+            mock.patch("core.rough_cut.subprocess.Popen", side_effect=_fake_popen),
+            mock.patch("core.rough_cut.wait_proc_cancellable", return_value=0),
+            mock.patch("core.rough_cut.load_wav_as_numpy", return_value=(np.zeros(16000, dtype=np.float32), 16000)),
+            mock.patch("core.rough_cut.analyze_mic_silences", return_value={"araliklar": []}),
+            mock.patch("core.rough_cut.analyze_action_peaks", return_value={"saniye_bazli": [], "yuzdelikler": {}}),
+            mock.patch("core.rough_cut.transcribe_in_subprocess", return_value=fake_tr) as mock_sub,
+        ):
+            _, data = analyze_video_for_rough_cut(
+                vid,
+                language="tr",
+                use_cache=True,
+                isolate_whisper_subprocess=True,
+            )
+            assert mock_sub.call_count == 1
+            assert data["transkript"]["dil"] == "tr"
+            assert "mic_sessizlikler" in data and "ikincil_sessizlikler" in data
+
+            # Second call with matching 'tr' cache reuses it directly (no re-transcribe)
+            _, data2 = analyze_video_for_rough_cut(
+                vid,
+                language="tr",
+                use_cache=True,
+                isolate_whisper_subprocess=True,
+            )
+            assert mock_sub.call_count == 1
+            assert data2["transkript"]["dil"] == "tr"

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from core.ai_edit import DEFAULT_GEMINI_MODEL, GEMINI_MODEL_CHOICES
 from core.shorts_ai import check_ollama_status, detect_gpu_and_recommend, pull_ollama_model
 from ui import I18n, UserSettings
 
@@ -233,6 +234,27 @@ class ShortsWizardDialog(QDialog):
         quota_lbl.setWordWrap(True)
         ge_lay.addWidget(quota_lbl)
 
+        ge_model_row = QHBoxLayout()
+        ge_model_lbl = QLabel(self.i18n.t("lbl_gemini_model"))
+        ge_model_lbl.setStyleSheet("color: #CBD5E1;")
+        ge_model_row.addWidget(ge_model_lbl)
+
+        self.combo_gemini_model = QComboBox()
+        self.combo_gemini_model.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        for m_id in GEMINI_MODEL_CHOICES:
+            self.combo_gemini_model.addItem(m_id, m_id)
+        cur_gm = (self.settings.gemini_model or DEFAULT_GEMINI_MODEL).strip()
+        gm_idx = self.combo_gemini_model.findData(cur_gm)
+        if gm_idx < 0 and cur_gm:
+            self.combo_gemini_model.addItem(cur_gm, cur_gm)
+            gm_idx = self.combo_gemini_model.findData(cur_gm)
+        if gm_idx >= 0:
+            self.combo_gemini_model.setCurrentIndex(gm_idx)
+        ge_model_row.addWidget(self.combo_gemini_model, 1)
+        ge_lay.addLayout(ge_model_row)
+
         key_row = QHBoxLayout()
         key_lbl = QLabel(self.i18n.t("lbl_gemini_key"))
         key_lbl.setStyleSheet("color: #CBD5E1;")
@@ -435,6 +457,9 @@ class ShortsWizardDialog(QDialog):
             self.settings.shorts_engine = "fast"
 
         self.settings.ollama_model = str(self.combo_ollama_model.currentData() or "qwen2.5:7b")
+        self.settings.gemini_model = str(
+            self.combo_gemini_model.currentData() or DEFAULT_GEMINI_MODEL
+        )
         self.settings.gemini_api_key = self.edit_gemini_key.text().strip()
         self.settings.shorts_wizard_completed = True
         self.settings.save()

@@ -300,3 +300,44 @@ def test_rough_cut_dual_speech_union_keeps_discord_when_mic_silent(tmp_path: Pat
     assert plan["ses_kanallari"]["ikincil_konusma_kanal_no"] == 3
     assert any(c["start_sec"] <= 10.5 and c["end_sec"] >= 14.5 for c in plan["klipler"])
     assert any("Speech activity" in c["sebep"] for c in plan["klipler"])
+
+
+def test_cut_profiles_padding_preroll_and_zero_word_mic_noise_filter(tmp_path: Path) -> None:
+    from core.rough_cut import CUT_PROFILES
+
+    assert CUT_PROFILES["tight"].pad_start >= 0.45 and CUT_PROFILES["tight"].pad_end >= 0.55
+    assert CUT_PROFILES["balanced"].pad_start >= 0.45 and CUT_PROFILES["balanced"].pad_end >= 0.55
+    assert CUT_PROFILES["relaxed"].pad_start >= 0.45 and CUT_PROFILES["relaxed"].pad_end >= 0.55
+    for key, exp_gap in (("tight", 2.0), ("balanced", 3.5), ("relaxed", 5.0)):
+        assert CUT_PROFILES[key].merge_gap == exp_gap
+        assert CUT_PROFILES[key].action_pre == 5.5
+        assert CUT_PROFILES[key].action_post == 2.5
+
+    analysis = {
+        "video_adi": "noise.mp4",
+        "video_yolu": str(tmp_path / "noise.mp4"),
+        "video_bilgisi": {"sure_sn": 60.0},
+        "ses_kanallari": {
+            "mikrofon_kanal_no": 1,
+            "oyun_kanal_no": 2,
+            "miks_kanal_no": None,
+            "kanallar": [{}, {}],
+        },
+        "transkript": {
+            "kelimeler": [
+                {"kelime": "Gercek", "baslangic": 10.0, "bitis": 10.5, "olasilik": 0.95},
+                {"kelime": "konusma.", "baslangic": 10.6, "bitis": 11.2, "olasilik": 0.96},
+            ]
+        },
+        "sessizlikler": {
+            "aktif_konusma_araliklari": [
+                {"baslangic": 0.0, "bitis": 50.0, "sure": 50.0},  # overlapping raw RMS dip-noise must not bloat clip
+                {"baslangic": 35.0, "bitis": 37.5, "sure": 2.5},  # isolated 0-word noise
+            ]
+        },
+        "oyun_enerji": {"yuzdelikler": {}, "saniye_bazli": []},
+    }
+    plan = build_rough_cut_plan(analysis, tmp_path / "noise_plan.json", profile_key="tight")
+    assert len(plan["klipler"]) == 1
+    assert plan["klipler"][0]["start_sec"] == 9.55
+    assert plan["klipler"][0]["end_sec"] == 11.75

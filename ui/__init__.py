@@ -12,11 +12,95 @@ from typing import Any
 from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+APP_VERSION = "v1.3.0-alpha"
 LOCALES_DIR = PROJECT_ROOT / "locales"
 SETTINGS_FILE = PROJECT_ROOT / "user_settings.json"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 
 SUPPORTED_UI_LANGS = ("tr", "en", "de", "ru", "zh")
+WHISPER_MODEL_CHOICES: tuple[str, ...] = ("large-v3", "medium", "small", "base")
+DEFAULT_GEMINI_UI_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+)
+DEFAULT_OLLAMA_UI_MODELS: tuple[str, ...] = (
+    "qwen2.5:7b",
+    "gemma3:4b",
+    "qwen2.5:3b",
+    "gemma3:12b",
+    "qwen2.5:14b",
+)
+
+_NON_TEXT_MODEL_TOKENS = ("image", "embedding", "aqa", "tts", "veo", "imagen", "audio")
+
+
+def fetch_gemini_text_models(api_key: str, timeout_ms: int = 12_000) -> list[str]:
+    """Fetch accessible text Gemini model IDs for the given API key (lazy google-genai import)."""
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("Missing API key")
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=key,
+        http_options=types.HttpOptions(timeout=timeout_ms),
+    )
+    models: list[str] = []
+    seen: set[str] = set()
+    for item in client.models.list():
+        raw_name = str(getattr(item, "name", "") or "").strip()
+        if not raw_name:
+            continue
+        clean = raw_name[7:] if raw_name.startswith("models/") else raw_name
+        low = clean.lower()
+        if "gemini" not in low:
+            continue
+        if any(tok in low for tok in _NON_TEXT_MODEL_TOKENS):
+            continue
+        if clean not in seen:
+            seen.add(clean)
+            models.append(clean)
+    return models
+
+
+def get_analysis_cache_stats(cache_dir: Path | None = None) -> tuple[int, int]:
+    """Return (file_count, total_bytes) for top-level *.json cache files (ignores thumbs/)."""
+    target = Path(cache_dir) if cache_dir is not None else (PROJECT_ROOT / ".cache")
+    if not target.is_dir():
+        return 0, 0
+    count = 0
+    total_bytes = 0
+    for entry in target.iterdir():
+        if entry.is_file() and entry.suffix.lower() == ".json":
+            try:
+                total_bytes += entry.stat().st_size
+                count += 1
+            except OSError:
+                pass
+    return count, total_bytes
+
+
+def clear_analysis_cache(cache_dir: Path | None = None) -> tuple[int, int]:
+    """Delete ONLY top-level *.json files in cache_dir (never touches thumbs/ or subdirs)."""
+    target = Path(cache_dir) if cache_dir is not None else (PROJECT_ROOT / ".cache")
+    if not target.is_dir():
+        return 0, 0
+    deleted_count = 0
+    deleted_bytes = 0
+    for entry in target.iterdir():
+        if entry.is_file() and entry.suffix.lower() == ".json":
+            try:
+                size = entry.stat().st_size
+                entry.unlink()
+                deleted_count += 1
+                deleted_bytes += size
+            except OSError:
+                pass
+    return deleted_count, deleted_bytes
 
 load_dotenv(PROJECT_ROOT / ".env")
 
@@ -98,10 +182,15 @@ class UserSettings:
     framing_mode: str = "center"  # "center" | "podcast" | "split_facecam"
     shorts_output_mode: str = "mp4_davinci"  # "mp4_only" | "mp4_davinci" | "mp4_premiere" | "davinci_only" | "premiere_only"
     ollama_model: str = "qwen2.5:7b"
+    ollama_url: str = "http://127.0.0.1:11434"
+    whisper_model: str = "large-v3"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash"
     initial_prompt: str = ""
     subtitle_margin_v: int = 520
+    # AI Edit settings
+    ai_edit_aggressiveness: str = "balanced"  # "light" | "balanced" | "strict"
+    ai_edit_output_mode: str = "cut"  # "cut" | "disable"
 
     def resolved_output_dir(self) -> Path:
         if self.output_dir.strip():
@@ -180,7 +269,7 @@ QPushButton#ModeTab {
     color: #94A3B8;
     border: 1.5px solid transparent;
     border-radius: 10px;
-    padding: 8px 24px;
+    padding: 8px 15px;
     font-size: 13px;
     font-weight: 600;
 }
@@ -201,13 +290,200 @@ QPushButton#GearButton {
     border: 1px solid rgba(148, 163, 184, 0.22);
     border-radius: 11px;
     font-size: 17px;
-    padding: 6px 12px;
+    padding: 4px 11px;
+    min-height: 32px;
+    max-height: 32px;
 }
 
 QPushButton#GearButton:hover {
     background-color: rgba(30, 41, 59, 0.95);
     color: #38BDF8;
     border-color: rgba(56, 189, 248, 0.55);
+}
+
+QLabel#VersionBadge {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #94A3B8;
+    background-color: rgba(30, 41, 59, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 8px;
+    padding: 2px 7px;
+}
+
+QPushButton#AiStatusPill {
+    border-radius: 11px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 32px;
+    max-height: 32px;
+}
+
+QPushButton#AiStatusPill[status="ollama"] {
+    background-color: rgba(16, 185, 129, 0.14);
+    color: #34D399;
+    border: 1px solid rgba(52, 211, 153, 0.40);
+}
+
+QPushButton#AiStatusPill[status="ollama"]:hover {
+    background-color: rgba(16, 185, 129, 0.24);
+    border-color: #34D399;
+}
+
+QPushButton#AiStatusPill[status="gemini"] {
+    background-color: rgba(14, 165, 233, 0.14);
+    color: #38BDF8;
+    border: 1px solid rgba(56, 189, 248, 0.40);
+}
+
+QPushButton#AiStatusPill[status="gemini"]:hover {
+    background-color: rgba(14, 165, 233, 0.24);
+    border-color: #38BDF8;
+}
+
+QPushButton#AiStatusPill[status="off"] {
+    background-color: rgba(245, 158, 11, 0.14);
+    color: #FBBF24;
+    border: 1px solid rgba(251, 191, 36, 0.40);
+}
+
+QPushButton#AiStatusPill[status="off"]:hover {
+    background-color: rgba(245, 158, 11, 0.24);
+    border-color: #FBBF24;
+}
+
+QPushButton#LangBadgePill {
+    background-color: rgba(15, 23, 42, 0.85);
+    color: #CBD5E1;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 11px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 32px;
+    max-height: 32px;
+}
+
+QPushButton#LangBadgePill:hover {
+    background-color: rgba(30, 41, 59, 0.95);
+    color: #7DD3FC;
+    border-color: rgba(56, 189, 248, 0.50);
+}
+
+QScrollArea#HudScroll {
+    background: transparent;
+    border: none;
+}
+
+QScrollArea#HudScroll > QWidget > QWidget {
+    background: transparent;
+}
+
+QFrame#AudioStrip {
+    background-color: rgba(9, 13, 22, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 10px;
+}
+
+QPushButton#AudioMapBtn {
+    background-color: rgba(14, 165, 233, 0.14);
+    color: #7DD3FC;
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    border-radius: 9px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#AudioMapBtn:hover {
+    background-color: rgba(14, 165, 233, 0.24);
+    border-color: #38BDF8;
+    color: #E0F2FE;
+}
+
+QPushButton#AudioMapBtn:disabled {
+    background-color: rgba(51, 65, 85, 0.38);
+    color: #64748B;
+    border-color: rgba(148, 163, 184, 0.14);
+}
+
+QFrame#ParamCard {
+    background-color: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 16px;
+}
+
+QLabel#SectionEyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    color: #64748B;
+}
+
+QFrame#MiniParamBox {
+    background-color: rgba(17, 24, 39, 0.80);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 12px;
+}
+
+QFrame#MiniParamBoxDisabled {
+    background-color: rgba(15, 23, 42, 0.45);
+    border: 1px dashed rgba(148, 163, 184, 0.16);
+    border-radius: 12px;
+}
+
+QFrame#SegGroup {
+    background-color: rgba(9, 13, 22, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 9px;
+}
+
+QPushButton#SegBtn {
+    background: transparent;
+    color: #94A3B8;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#SegBtn:hover {
+    color: #E2E8F0;
+}
+
+QPushButton#SegBtn[active="true"] {
+    background-color: rgba(14, 165, 233, 0.18);
+    color: #F8FAFC;
+    border: 1px solid #22D3EE;
+}
+
+QPushButton#SegBtn:disabled {
+    color: #475569;
+    border-color: transparent;
+    background: transparent;
+}
+
+QLabel#SoonBadge {
+    font-size: 10px;
+    font-weight: 700;
+    color: #FBBF24;
+    background-color: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(251, 191, 36, 0.32);
+    border-radius: 6px;
+    padding: 1px 6px;
+}
+
+QLabel#ParamTitle {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #E2E8F0;
+}
+
+QLabel#ParamDesc {
+    font-size: 11.5px;
+    color: #94A3B8;
 }
 
 /* Drop Zone */

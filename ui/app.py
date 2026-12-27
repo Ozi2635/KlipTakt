@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -34,11 +34,12 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -54,13 +55,15 @@ from core.audio_analyzer import (
     probe_media,
 )
 from core.pipeline import (
+    AIEditConfig,
     RoughCutConfig,
     ShortsConfig,
+    run_ai_edit_pipeline,
     run_rough_cut_pipeline,
     run_shorts_pipeline,
 )
 from core.transcriber import format_hh_mm_ss
-from ui import DARK_GLASS_QSS, I18n, UserSettings
+from ui import APP_VERSION, DARK_GLASS_QSS, I18n, UserSettings
 from ui.settings_dialog import SettingsDialog
 from ui.shorts_wizard import ShortsWizardDialog
 
@@ -121,6 +124,7 @@ class ProcessingWorker(QThread):
         mic_track: int | None = None,
         game_track: int | None = None,
         secondary_speech_track: int | None = None,
+        edit_note: str = "",
     ) -> None:
         super().__init__()
         self.mode = mode
@@ -130,6 +134,7 @@ class ProcessingWorker(QThread):
         self.mic_track = mic_track
         self.game_track = game_track
         self.secondary_speech_track = secondary_speech_track
+        self.edit_note = edit_note
         self.controller = ProcessController()
 
     def request_cancel(self) -> None:
@@ -157,6 +162,7 @@ class ProcessingWorker(QThread):
                     mic_track=self.mic_track,
                     game_track=self.game_track,
                     secondary_speech_track=self.secondary_speech_track,
+                    model_name=self.settings.whisper_model,
                 )
                 result = run_rough_cut_pipeline(
                     video_path=self.video_path,
@@ -165,7 +171,7 @@ class ProcessingWorker(QThread):
                     progress_callback=self.progress.emit,
                 )
                 self.completed.emit("rough_cut", result)
-            else:
+            elif self.mode == "shorts":
                 cfg_s = ShortsConfig(
                     output_dir=self.settings.resolved_output_dir(),
                     speech_lang=self.settings.speech_lang,
@@ -183,6 +189,7 @@ class ProcessingWorker(QThread):
                     txt_labels=self.txt_labels,
                     mic_track=self.mic_track,
                     game_track=self.game_track,
+                    model_name=self.settings.whisper_model,
                 )
                 result = run_shorts_pipeline(
                     video_path=self.video_path,
@@ -191,6 +198,35 @@ class ProcessingWorker(QThread):
                     progress_callback=self.progress.emit,
                 )
                 self.completed.emit("shorts", result)
+            elif self.mode == "ai_edit":
+                cfg_ai = AIEditConfig(
+                    output_dir=self.settings.resolved_output_dir(),
+                    aggressiveness=self.settings.ai_edit_aggressiveness,
+                    output_mode=self.settings.ai_edit_output_mode,
+                    edit_note=self.edit_note,
+                    ai_engine=self.settings.shorts_engine,
+                    ollama_model=self.settings.ollama_model,
+                    gemini_api_key=self.settings.resolved_gemini_key(),
+                    gemini_model=self.settings.gemini_model,
+                    export_format=self.settings.editor_format,
+                    speech_lang=self.settings.speech_lang,
+                    hardware=self.settings.hardware,
+                    initial_prompt=self.settings.initial_prompt,
+                    speech_track=self.mic_track,
+                    secondary_speech_track=self.secondary_speech_track,
+                    game_track=self.game_track,
+                    model_name=self.settings.whisper_model,
+                    ollama_url=self.settings.ollama_url,
+                )
+                result = run_ai_edit_pipeline(
+                    video_path=self.video_path,
+                    config=cfg_ai,
+                    controller=self.controller,
+                    progress_callback=self.progress.emit,
+                )
+                self.completed.emit("ai_edit", result)
+            else:
+                raise ValueError(f"Unsupported mode: {self.mode}")
         except OperationCancelled as exc:
             self.controller.cleanup_artifacts()
             self.controller.log_cancelled(exc.stage)
@@ -375,7 +411,7 @@ class KlipTaktWindow(QMainWindow):
         self.settings = UserSettings.load()
         self.i18n = I18n(self.settings.ui_lang)
 
-        self.active_mode = "rough_cut"  # "rough_cut" | "shorts"
+        self.active_mode = "rough_cut"  # "rough_cut" | "shorts" | "ai_edit"
         self.current_video: Path | None = None
         self.current_probe: dict[str, Any] = {}
         self.current_tracks: list[dict[str, Any]] = []
@@ -389,37 +425,72 @@ class KlipTaktWindow(QMainWindow):
         self._is_cancelling: bool = False
 
         self.setWindowTitle(self.i18n.t("app_title"))
-        self.setMinimumSize(680, 470)
-        self.resize(740, 500)
+        self.setMinimumSize(820, 560)
+        self.resize(920, 660)
 
         self._build_hud()
         self._retranslate_ui()
         self._apply_mode_visuals()
 
+    @staticmethod
+    def _set_seg_active(buttons: dict[str, QPushButton], active_code: str) -> None:
+        for code, btn in buttons.items():
+            btn.setProperty("active", "true" if code == active_code else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _make_seg_group(
+        self,
+        codes: tuple[str, ...],
+        on_click_factory,
+    ) -> tuple[QFrame, dict[str, QPushButton]]:
+        frame = QFrame()
+        frame.setObjectName("SegGroup")
+        lay = QHBoxLayout(frame)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(3)
+        btn_map: dict[str, QPushButton] = {}
+        for code in codes:
+            btn = QPushButton()
+            btn.setObjectName("SegBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(on_click_factory(code))
+            lay.addWidget(btn, 1)
+            btn_map[code] = btn
+        return frame, btn_map
+
     def _build_hud(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(28, 22, 28, 24)
-        root.setSpacing(20)
+        root.setContentsMargins(24, 18, 24, 18)
+        root.setSpacing(14)
 
         # ==================== 1. TOP BAR ====================
         top_bar = QHBoxLayout()
-        top_bar.setSpacing(12)
+        top_bar.setSpacing(10)
 
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(8)
         self.lbl_brand = QLabel("KlipTakt")
         self.lbl_brand.setStyleSheet(
-            "font-size: 21px; font-weight: 800; letter-spacing: 0.6px; color: #F8FAFC;"
+            "font-size: 20px; font-weight: 800; letter-spacing: 0.5px; color: #F8FAFC;"
         )
-        top_bar.addWidget(self.lbl_brand)
+        brand_row.addWidget(self.lbl_brand)
+
+        self.lbl_version = QLabel(APP_VERSION)
+        self.lbl_version.setObjectName("VersionBadge")
+        brand_row.addWidget(self.lbl_version, 0, Qt.AlignmentFlag.AlignVCenter)
+        top_bar.addLayout(brand_row)
         top_bar.addStretch(1)
 
-        # 2-Way Neon Segmented Mode Switch ("Rough Cut" | "Shorts")
+        # 3-Way Neon Segmented Mode Switch: Rough Cut | AI Edit | Shorts
         seg_frame = QFrame()
         seg_frame.setObjectName("SegmentedBar")
         seg_lay = QHBoxLayout(seg_frame)
         seg_lay.setContentsMargins(4, 4, 4, 4)
-        seg_lay.setSpacing(6)
+        seg_lay.setSpacing(5)
 
         self.btn_mode_rough = QPushButton()
         self.btn_mode_rough.setObjectName("ModeTab")
@@ -427,38 +498,78 @@ class KlipTaktWindow(QMainWindow):
         self.btn_mode_rough.clicked.connect(lambda: self._switch_mode("rough_cut"))
         seg_lay.addWidget(self.btn_mode_rough)
 
+        self.btn_mode_ai_edit = QPushButton()
+        self.btn_mode_ai_edit.setObjectName("ModeTab")
+        self.btn_mode_ai_edit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_ai_edit.clicked.connect(lambda: self._switch_mode("ai_edit"))
+        seg_lay.addWidget(self.btn_mode_ai_edit)
+
         self.btn_mode_shorts = QPushButton()
         self.btn_mode_shorts.setObjectName("ModeTab")
         self.btn_mode_shorts.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mode_shorts.clicked.connect(lambda: self._switch_mode("shorts"))
         seg_lay.addWidget(self.btn_mode_shorts)
 
-        # Subtle neon glow on segmented bar
         glow = QGraphicsDropShadowEffect(self)
-        glow.setBlurRadius(24)
+        glow.setBlurRadius(22)
         glow.setOffset(0, 0)
-        glow.setColor(QColor(34, 211, 238, 65))
+        glow.setColor(QColor(34, 211, 238, 60))
         seg_frame.setGraphicsEffect(glow)
 
         top_bar.addWidget(seg_frame)
         top_bar.addStretch(1)
 
+        right_bar = QHBoxLayout()
+        right_bar.setSpacing(8)
+        self.btn_lang_badge = QPushButton()
+        self.btn_lang_badge.setObjectName("LangBadgePill")
+        self.btn_lang_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lang_badge.clicked.connect(self._open_settings)
+        right_bar.addWidget(self.btn_lang_badge)
+
+        self.btn_ai_status = QPushButton()
+        self.btn_ai_status.setObjectName("AiStatusPill")
+        self.btn_ai_status.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ai_status.clicked.connect(self._on_ai_status_clicked)
+        right_bar.addWidget(self.btn_ai_status)
+
         self.btn_settings = QPushButton("⚙")
         self.btn_settings.setObjectName("GearButton")
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.clicked.connect(self._open_settings)
-        top_bar.addWidget(self.btn_settings)
+        right_bar.addWidget(self.btn_settings)
+        top_bar.addLayout(right_bar)
 
         root.addLayout(top_bar)
 
-        # ==================== 2. CENTER DROP ZONE / FILE CARD ====================
+        # ==================== 2. SCROLLABLE CARDS AREA ====================
+        self.mid_scroll = QScrollArea()
+        self.mid_scroll.setObjectName("HudScroll")
+        self.mid_scroll.setWidgetResizable(True)
+        self.mid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.mid_scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        mid_outer = QWidget()
+        outer_lay = QHBoxLayout(mid_outer)
+        outer_lay.setContentsMargins(0, 6, 0, 6)
+        outer_lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+
+        self.mid_inner = QWidget()
+        self.mid_inner.setMaximumWidth(1120)
+        self.mid_inner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        mid_lay = QVBoxLayout(self.mid_inner)
+        mid_lay.setContentsMargins(0, 2, 0, 2)
+        mid_lay.setSpacing(14)
+
+        # --- Card 1: Media & Audio Channels ---
         self.drop_zone = DropZoneFrame()
-        self.drop_zone.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.drop_zone.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.drop_zone.setMinimumHeight(148)
         self.drop_zone.clicked_empty.connect(self._browse_video)
         self.drop_zone.file_dropped.connect(self._load_video_path)
 
         dz_lay = QVBoxLayout(self.drop_zone)
-        dz_lay.setContentsMargins(24, 20, 24, 20)
+        dz_lay.setContentsMargins(18, 16, 18, 16)
 
         self.center_stack = QStackedWidget()
 
@@ -467,115 +578,340 @@ class KlipTaktWindow(QMainWindow):
         empty_page.setStyleSheet("background: transparent;")
         ep_lay = QVBoxLayout(empty_page)
         ep_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ep_lay.setSpacing(8)
+        ep_lay.setSpacing(6)
 
         icon_lbl = QLabel("🎬")
         icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_lbl.setStyleSheet("font-size: 36px;")
+        icon_lbl.setStyleSheet("font-size: 32px;")
         ep_lay.addWidget(icon_lbl)
 
         self.lbl_drop_title = QLabel()
         self.lbl_drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_drop_title.setWordWrap(True)
-        self.lbl_drop_title.setStyleSheet("font-size: 15px; font-weight: 600; color: #F1F5F9;")
+        self.lbl_drop_title.setStyleSheet("font-size: 14.5px; font-weight: 600; color: #F1F5F9;")
         ep_lay.addWidget(self.lbl_drop_title)
 
         self.lbl_drop_sub = QLabel()
         self.lbl_drop_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_drop_sub.setWordWrap(True)
-        self.lbl_drop_sub.setStyleSheet("font-size: 12px; color: #64748B;")
+        self.lbl_drop_sub.setStyleSheet("font-size: 11.5px; color: #64748B;")
         ep_lay.addWidget(self.lbl_drop_sub)
 
         self.center_stack.addWidget(empty_page)
 
-        # Page 1: Loaded File Card + 1-Line Clickable Track Summary
+        # Page 1: Loaded File Card + Recessed Audio Channels Strip
         loaded_page = QWidget()
         loaded_page.setStyleSheet("background: transparent;")
         lp_lay = QVBoxLayout(loaded_page)
-        lp_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lp_lay.setContentsMargins(0, 0, 0, 0)
         lp_lay.setSpacing(12)
 
-        file_card = QFrame()
-        file_card.setObjectName("FileCard")
-        fc_lay = QHBoxLayout(file_card)
-        fc_lay.setContentsMargins(14, 12, 14, 12)
-        fc_lay.setSpacing(16)
+        top_file_row = QHBoxLayout()
+        top_file_row.setSpacing(14)
 
         self.lbl_thumb = QLabel()
-        self.lbl_thumb.setFixedSize(128, 72)
+        self.lbl_thumb.setFixedSize(120, 68)
         self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_thumb.setStyleSheet(
             "background-color: #0F172A; border: 1px solid rgba(148,163,184,0.2); "
             "border-radius: 8px; color: #475569; font-size: 20px;"
         )
         self.lbl_thumb.setText("▶")
-        fc_lay.addWidget(self.lbl_thumb)
+        top_file_row.addWidget(self.lbl_thumb)
 
         meta_lay = QVBoxLayout()
         meta_lay.setSpacing(4)
         self.lbl_file_name = QLabel()
-        self.lbl_file_name.setStyleSheet("font-size: 14px; font-weight: 700; color: #F8FAFC;")
+        self.lbl_file_name.setStyleSheet("font-size: 14.5px; font-weight: 700; color: #F8FAFC;")
         self.lbl_file_name.setWordWrap(True)
         meta_lay.addWidget(self.lbl_file_name)
 
         self.lbl_file_duration = QLabel()
         self.lbl_file_duration.setStyleSheet("font-size: 12px; color: #94A3B8;")
         meta_lay.addWidget(self.lbl_file_duration)
-        fc_lay.addLayout(meta_lay, 1)
+        meta_lay.addStretch(1)
+        top_file_row.addLayout(meta_lay, 1)
 
         self.btn_remove_file = QPushButton("×")
         self.btn_remove_file.setObjectName("RemoveFileBtn")
         self.btn_remove_file.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_remove_file.clicked.connect(self._clear_video)
-        fc_lay.addWidget(self.btn_remove_file, 0, Qt.AlignmentFlag.AlignTop)
+        top_file_row.addWidget(self.btn_remove_file, 0, Qt.AlignmentFlag.AlignTop)
+        lp_lay.addLayout(top_file_row)
 
-        lp_lay.addWidget(file_card)
+        audio_strip = QFrame()
+        audio_strip.setObjectName("AudioStrip")
+        as_lay = QHBoxLayout(audio_strip)
+        as_lay.setContentsMargins(14, 10, 12, 10)
+        as_lay.setSpacing(12)
 
-        # Single-line clickable pill bar (Track + Shorts Mode + Framing + Shorts Output)
-        track_row = QHBoxLayout()
-        track_row.setSpacing(6)
-        track_row.addStretch(1)
+        as_text = QVBoxLayout()
+        as_text.setSpacing(2)
+        self.lbl_audio_strip_title = QLabel()
+        self.lbl_audio_strip_title.setStyleSheet("font-size: 11px; font-weight: 700; color: #64748B;")
+        as_text.addWidget(self.lbl_audio_strip_title)
+
+        self.lbl_audio_strip_value = QLabel()
+        self.lbl_audio_strip_value.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #E2E8F0;")
+        self.lbl_audio_strip_value.setWordWrap(True)
+        as_text.addWidget(self.lbl_audio_strip_value)
+        as_lay.addLayout(as_text, 1)
+
         self.btn_track_summary = QPushButton()
-        self.btn_track_summary.setObjectName("TrackPill")
-        self.btn_track_summary.setSizePolicy(
-            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
-        )
+        self.btn_track_summary.setObjectName("AudioMapBtn")
         self.btn_track_summary.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_track_summary.clicked.connect(self._open_track_picker)
-        track_row.addWidget(self.btn_track_summary)
-
-        self.btn_shorts_mode = QPushButton()
-        self.btn_shorts_mode.setObjectName("TrackPill")
-        self.btn_shorts_mode.setSizePolicy(
-            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
-        )
-        self.btn_shorts_mode.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_shorts_mode.clicked.connect(self._open_shorts_mode_menu)
-        track_row.addWidget(self.btn_shorts_mode)
-
-        self.btn_shorts_framing = QPushButton()
-        self.btn_shorts_framing.setObjectName("TrackPill")
-        self.btn_shorts_framing.setSizePolicy(
-            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
-        )
-        self.btn_shorts_framing.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_shorts_framing.clicked.connect(self._open_shorts_framing_menu)
-        track_row.addWidget(self.btn_shorts_framing)
-
-        self.btn_shorts_output = QPushButton()
-        self.btn_shorts_output.setObjectName("TrackPill")
-        self.btn_shorts_output.setSizePolicy(
-            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
-        )
-        self.btn_shorts_output.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_shorts_output.clicked.connect(self._open_shorts_output_menu)
-        track_row.addWidget(self.btn_shorts_output)
-        track_row.addStretch(1)
-        lp_lay.addLayout(track_row)
+        as_lay.addWidget(self.btn_track_summary, 0, Qt.AlignmentFlag.AlignVCenter)
+        lp_lay.addWidget(audio_strip)
 
         self.center_stack.addWidget(loaded_page)
         dz_lay.addWidget(self.center_stack)
-        root.addWidget(self.drop_zone, 1)
+        mid_lay.addWidget(self.drop_zone)
+
+        # --- Card 2: Dynamic Mode Parameters ---
+        self.param_card = QFrame()
+        self.param_card.setObjectName("ParamCard")
+        self.param_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        pc_lay = QVBoxLayout(self.param_card)
+        pc_lay.setContentsMargins(18, 16, 18, 16)
+        pc_lay.setSpacing(12)
+
+        self.lbl_param_eyebrow = QLabel()
+        self.lbl_param_eyebrow.setObjectName("SectionEyebrow")
+        pc_lay.addWidget(self.lbl_param_eyebrow)
+
+        self.param_stack = QStackedWidget()
+
+        # Page 0: Rough Cut Parameters
+        rough_page = QWidget()
+        rough_page.setStyleSheet("background: transparent;")
+        rp_lay = QHBoxLayout(rough_page)
+        rp_lay.setContentsMargins(0, 0, 0, 0)
+        rp_lay.setSpacing(10)
+
+        box_r_prof = QFrame()
+        box_r_prof.setObjectName("MiniParamBox")
+        brp_lay = QVBoxLayout(box_r_prof)
+        brp_lay.setContentsMargins(14, 12, 14, 12)
+        brp_lay.setSpacing(8)
+        self.lbl_rough_profile_title = QLabel()
+        self.lbl_rough_profile_title.setObjectName("ParamTitle")
+        brp_lay.addWidget(self.lbl_rough_profile_title)
+        r_prof_grp, self.btns_rough_profile = self._make_seg_group(
+            ("tight", "balanced", "relaxed"),
+            lambda c: lambda: self._set_rough_profile(c),
+        )
+        brp_lay.addWidget(r_prof_grp)
+        self.lbl_rough_profile_desc = QLabel()
+        self.lbl_rough_profile_desc.setObjectName("ParamDesc")
+        self.lbl_rough_profile_desc.setWordWrap(True)
+        brp_lay.addWidget(self.lbl_rough_profile_desc)
+        brp_lay.addStretch(1)
+        rp_lay.addWidget(box_r_prof, 1)
+
+        box_r_ed = QFrame()
+        box_r_ed.setObjectName("MiniParamBox")
+        bre_lay = QVBoxLayout(box_r_ed)
+        bre_lay.setContentsMargins(14, 12, 14, 12)
+        bre_lay.setSpacing(8)
+        self.lbl_rough_editor_title = QLabel()
+        self.lbl_rough_editor_title.setObjectName("ParamTitle")
+        bre_lay.addWidget(self.lbl_rough_editor_title)
+        r_ed_grp, self.btns_rough_editor = self._make_seg_group(
+            ("davinci", "premiere", "both"),
+            lambda c: lambda: self._set_rough_editor(c),
+        )
+        bre_lay.addWidget(r_ed_grp)
+        self.lbl_rough_editor_desc = QLabel()
+        self.lbl_rough_editor_desc.setObjectName("ParamDesc")
+        self.lbl_rough_editor_desc.setWordWrap(True)
+        bre_lay.addWidget(self.lbl_rough_editor_desc)
+        bre_lay.addStretch(1)
+        rp_lay.addWidget(box_r_ed, 1)
+
+        self.param_stack.addWidget(rough_page)
+
+        # Page 1: AI Edit Parameters
+        ai_page = QWidget()
+        ai_page.setStyleSheet("background: transparent;")
+        ap_lay = QVBoxLayout(ai_page)
+        ap_lay.setContentsMargins(0, 0, 0, 0)
+        ap_lay.setSpacing(12)
+
+        ai_grid = QHBoxLayout()
+        ai_grid.setSpacing(10)
+
+        box_ai_agg = QFrame()
+        box_ai_agg.setObjectName("MiniParamBox")
+        baa_lay = QVBoxLayout(box_ai_agg)
+        baa_lay.setContentsMargins(14, 12, 14, 12)
+        baa_lay.setSpacing(8)
+        self.lbl_ai_agg_title = QLabel()
+        self.lbl_ai_agg_title.setObjectName("ParamTitle")
+        baa_lay.addWidget(self.lbl_ai_agg_title)
+        ai_agg_grp, self.btns_ai_agg = self._make_seg_group(
+            ("light", "balanced", "strict"),
+            lambda c: lambda: self._set_ai_agg(c),
+        )
+        baa_lay.addWidget(ai_agg_grp)
+        self.lbl_ai_agg_desc = QLabel()
+        self.lbl_ai_agg_desc.setObjectName("ParamDesc")
+        self.lbl_ai_agg_desc.setWordWrap(True)
+        baa_lay.addWidget(self.lbl_ai_agg_desc)
+        baa_lay.addStretch(1)
+        ai_grid.addWidget(box_ai_agg, 1)
+
+        box_ai_mode = QFrame()
+        box_ai_mode.setObjectName("MiniParamBox")
+        bam_lay = QVBoxLayout(box_ai_mode)
+        bam_lay.setContentsMargins(14, 12, 14, 12)
+        bam_lay.setSpacing(8)
+        self.lbl_ai_mode_title = QLabel()
+        self.lbl_ai_mode_title.setObjectName("ParamTitle")
+        bam_lay.addWidget(self.lbl_ai_mode_title)
+        ai_mode_grp, self.btns_ai_output_mode = self._make_seg_group(
+            ("cut", "disable"),
+            lambda c: lambda: self._set_ai_output_mode(c),
+        )
+        bam_lay.addWidget(ai_mode_grp)
+        self.lbl_ai_mode_desc = QLabel()
+        self.lbl_ai_mode_desc.setObjectName("ParamDesc")
+        self.lbl_ai_mode_desc.setWordWrap(True)
+        bam_lay.addWidget(self.lbl_ai_mode_desc)
+        bam_lay.addStretch(1)
+        ai_grid.addWidget(box_ai_mode, 1)
+
+        # Disabled placeholder card for Game & Action Protection ("Soon")
+        self.box_ai_action_placeholder = QFrame()
+        self.box_ai_action_placeholder.setObjectName("MiniParamBoxDisabled")
+        self.box_ai_action_placeholder.setEnabled(False)
+        baap_lay = QVBoxLayout(self.box_ai_action_placeholder)
+        baap_lay.setContentsMargins(14, 12, 14, 12)
+        baap_lay.setSpacing(8)
+
+        act_title_row = QHBoxLayout()
+        act_title_row.setSpacing(6)
+        self.lbl_ai_action_title = QLabel()
+        self.lbl_ai_action_title.setObjectName("ParamTitle")
+        act_title_row.addWidget(self.lbl_ai_action_title)
+        act_title_row.addStretch(1)
+        self.lbl_ai_action_soon = QLabel()
+        self.lbl_ai_action_soon.setObjectName("SoonBadge")
+        act_title_row.addWidget(self.lbl_ai_action_soon)
+        baap_lay.addLayout(act_title_row)
+
+        act_grp, self.btns_ai_action_placeholder = self._make_seg_group(
+            ("off", "auto"),
+            lambda c: lambda: None,
+        )
+        baap_lay.addWidget(act_grp)
+        self.lbl_ai_action_desc = QLabel()
+        self.lbl_ai_action_desc.setObjectName("ParamDesc")
+        self.lbl_ai_action_desc.setWordWrap(True)
+        baap_lay.addWidget(self.lbl_ai_action_desc)
+        baap_lay.addStretch(1)
+        ai_grid.addWidget(self.box_ai_action_placeholder, 1)
+        ap_lay.addLayout(ai_grid)
+
+        # Full-width AI Edit Note
+        note_wrap = QVBoxLayout()
+        note_wrap.setSpacing(5)
+        self.lbl_ai_note_title = QLabel()
+        self.lbl_ai_note_title.setObjectName("ParamTitle")
+        note_wrap.addWidget(self.lbl_ai_note_title)
+
+        self.edit_ai_note = QLineEdit()
+        self.edit_ai_note.setClearButtonEnabled(True)
+        note_wrap.addWidget(self.edit_ai_note)
+
+        self.lbl_ai_note_hint = QLabel()
+        self.lbl_ai_note_hint.setObjectName("ParamDesc")
+        self.lbl_ai_note_hint.setWordWrap(True)
+        note_wrap.addWidget(self.lbl_ai_note_hint)
+        ap_lay.addLayout(note_wrap)
+
+        self.lbl_ai_edit_hint = QLabel()
+        self.lbl_ai_edit_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_ai_edit_hint.setWordWrap(True)
+        self.lbl_ai_edit_hint.setStyleSheet("font-size: 11.5px; color: #7DD3FC;")
+        ap_lay.addWidget(self.lbl_ai_edit_hint)
+
+        self.param_stack.addWidget(ai_page)
+
+        # Page 2: Shorts Parameters
+        shorts_page = QWidget()
+        shorts_page.setStyleSheet("background: transparent;")
+        sp_lay = QHBoxLayout(shorts_page)
+        sp_lay.setContentsMargins(0, 0, 0, 0)
+        sp_lay.setSpacing(10)
+
+        box_s_style = QFrame()
+        box_s_style.setObjectName("MiniParamBox")
+        bss_lay = QVBoxLayout(box_s_style)
+        bss_lay.setContentsMargins(14, 12, 14, 12)
+        bss_lay.setSpacing(8)
+        self.lbl_shorts_style_title = QLabel()
+        self.lbl_shorts_style_title.setObjectName("ParamTitle")
+        bss_lay.addWidget(self.lbl_shorts_style_title)
+        s_style_grp, self.btns_shorts_style = self._make_seg_group(
+            ("story", "montage"),
+            lambda c: lambda: self._set_shorts_style(c),
+        )
+        bss_lay.addWidget(s_style_grp)
+        self.lbl_shorts_style_desc = QLabel()
+        self.lbl_shorts_style_desc.setObjectName("ParamDesc")
+        self.lbl_shorts_style_desc.setWordWrap(True)
+        bss_lay.addWidget(self.lbl_shorts_style_desc)
+        bss_lay.addStretch(1)
+        sp_lay.addWidget(box_s_style, 1)
+
+        box_s_frame = QFrame()
+        box_s_frame.setObjectName("MiniParamBox")
+        bsf_lay = QVBoxLayout(box_s_frame)
+        bsf_lay.setContentsMargins(14, 12, 14, 12)
+        bsf_lay.setSpacing(8)
+        self.lbl_shorts_framing_title = QLabel()
+        self.lbl_shorts_framing_title.setObjectName("ParamTitle")
+        bsf_lay.addWidget(self.lbl_shorts_framing_title)
+        s_frame_grp, self.btns_shorts_framing = self._make_seg_group(
+            ("center", "podcast", "split_facecam"),
+            lambda c: lambda: self._set_shorts_framing(c),
+        )
+        bsf_lay.addWidget(s_frame_grp)
+        self.lbl_shorts_framing_desc = QLabel()
+        self.lbl_shorts_framing_desc.setObjectName("ParamDesc")
+        self.lbl_shorts_framing_desc.setWordWrap(True)
+        bsf_lay.addWidget(self.lbl_shorts_framing_desc)
+        bsf_lay.addStretch(1)
+        sp_lay.addWidget(box_s_frame, 1)
+
+        box_s_out = QFrame()
+        box_s_out.setObjectName("MiniParamBox")
+        bso_lay = QVBoxLayout(box_s_out)
+        bso_lay.setContentsMargins(14, 12, 14, 12)
+        bso_lay.setSpacing(8)
+        self.lbl_shorts_output_title = QLabel()
+        self.lbl_shorts_output_title.setObjectName("ParamTitle")
+        bso_lay.addWidget(self.lbl_shorts_output_title)
+        self.combo_shorts_output = QComboBox()
+        self.combo_shorts_output.currentIndexChanged.connect(self._on_shorts_output_changed)
+        bso_lay.addWidget(self.combo_shorts_output)
+        self.lbl_shorts_output_desc = QLabel()
+        self.lbl_shorts_output_desc.setObjectName("ParamDesc")
+        self.lbl_shorts_output_desc.setWordWrap(True)
+        bso_lay.addWidget(self.lbl_shorts_output_desc)
+        bso_lay.addStretch(1)
+        sp_lay.addWidget(box_s_out, 1)
+
+        self.param_stack.addWidget(shorts_page)
+
+        pc_lay.addWidget(self.param_stack)
+        mid_lay.addWidget(self.param_card)
+        mid_lay.addStretch(1)
+
+        outer_lay.addWidget(self.mid_inner, 1)
+        self.mid_scroll.setWidget(mid_outer)
+        root.addWidget(self.mid_scroll, 1)
 
         # ==================== 3. BOTTOM ACTION / PROGRESS / SUMMARY ====================
         self.bottom_stack = QStackedWidget()
@@ -671,28 +1007,82 @@ class KlipTaktWindow(QMainWindow):
     def _retranslate_ui(self) -> None:
         self.setWindowTitle(self.i18n.t("app_title"))
         self.lbl_brand.setText(self.i18n.t("app_title"))
+        self.lbl_version.setText(APP_VERSION)
         self.btn_mode_rough.setText(self.i18n.t("mode_rough_cut"))
+        self.btn_mode_ai_edit.setText(self.i18n.t("mode_ai_edit"))
         self.btn_mode_shorts.setText(self.i18n.t("mode_shorts"))
+        self.btn_lang_badge.setToolTip(self.i18n.t("lang_badge_tooltip"))
+        self.btn_ai_status.setToolTip(self.i18n.t("ai_badge_tooltip"))
         self.btn_settings.setToolTip(self.i18n.t("settings_tooltip"))
 
         self.lbl_drop_title.setText(self.i18n.t("drop_title"))
         self.lbl_drop_sub.setText(self.i18n.t("drop_subtitle"))
         self.btn_remove_file.setToolTip(self.i18n.t("remove_file_tooltip"))
+        self.lbl_audio_strip_title.setText(self.i18n.t("audio_strip_title"))
+        self.btn_track_summary.setText(self.i18n.t("btn_map_audio_tracks"))
         self.btn_track_summary.setToolTip(self.i18n.t("track_summary_tooltip"))
-        self.btn_shorts_mode.setToolTip(self.i18n.t("shorts_mode_tooltip"))
-        self.btn_shorts_framing.setToolTip(self.i18n.t("shorts_framing_tooltip"))
-        self.btn_shorts_output.setToolTip(self.i18n.t("shorts_output_tooltip"))
+
+        # Rough Cut params
+        self.lbl_rough_profile_title.setText(self.i18n.t("rough_param_profile_title"))
+        self.btns_rough_profile["tight"].setText(self.i18n.t("profile_tight"))
+        self.btns_rough_profile["balanced"].setText(self.i18n.t("profile_balanced"))
+        self.btns_rough_profile["relaxed"].setText(self.i18n.t("profile_relaxed"))
+        self.lbl_rough_editor_title.setText(self.i18n.t("rough_param_editor_title"))
+        self.btns_rough_editor["davinci"].setText("DaVinci")
+        self.btns_rough_editor["premiere"].setText("Premiere")
+        self.btns_rough_editor["both"].setText(self.i18n.t("rough_editor_short_both"))
+
+        # AI Edit params
+        self.lbl_ai_agg_title.setText(self.i18n.t("ai_param_agg_title"))
+        self.btns_ai_agg["light"].setText(self.i18n.t("ai_edit_agg_light"))
+        self.btns_ai_agg["balanced"].setText(self.i18n.t("ai_edit_agg_balanced"))
+        self.btns_ai_agg["strict"].setText(self.i18n.t("ai_edit_agg_strict"))
+        self.lbl_ai_mode_title.setText(self.i18n.t("ai_param_mode_title"))
+        self.btns_ai_output_mode["cut"].setText(self.i18n.t("ai_edit_mode_cut"))
+        self.btns_ai_output_mode["disable"].setText(self.i18n.t("ai_edit_mode_disable"))
+        self.lbl_ai_action_title.setText(self.i18n.t("ai_param_action_title"))
+        self.lbl_ai_action_soon.setText(self.i18n.t("badge_soon"))
+        self.btns_ai_action_placeholder["off"].setText(self.i18n.t("ai_action_off"))
+        self.btns_ai_action_placeholder["auto"].setText(self.i18n.t("ai_action_auto"))
+        self.lbl_ai_action_desc.setText(self.i18n.t("ai_action_soon_desc"))
+        self.lbl_ai_note_title.setText(self.i18n.t("ai_note_title"))
+        self.edit_ai_note.setPlaceholderText(self.i18n.t("ai_edit_note_placeholder"))
+        self.lbl_ai_note_hint.setText(self.i18n.t("ai_note_hint"))
+        self.lbl_ai_edit_hint.setText(self.i18n.t("ai_edit_drop_hint"))
+
+        # Shorts params
+        self.lbl_shorts_style_title.setText(self.i18n.t("shorts_param_style_title"))
+        self.btns_shorts_style["story"].setText(self.i18n.t("shorts_mode_short_story"))
+        self.btns_shorts_style["montage"].setText(self.i18n.t("shorts_mode_short_montage"))
+        self.lbl_shorts_framing_title.setText(self.i18n.t("shorts_param_framing_title"))
+        self.btns_shorts_framing["center"].setText(self.i18n.t("shorts_framing_short_center"))
+        self.btns_shorts_framing["podcast"].setText(self.i18n.t("shorts_framing_short_podcast"))
+        self.btns_shorts_framing["split_facecam"].setText(
+            self.i18n.t("shorts_framing_short_split_facecam")
+        )
+        self.lbl_shorts_output_title.setText(self.i18n.t("shorts_param_output_title"))
+        self.combo_shorts_output.blockSignals(True)
+        self.combo_shorts_output.clear()
+        for code in (
+            "mp4_only",
+            "mp4_davinci",
+            "mp4_premiere",
+            "davinci_only",
+            "premiere_only",
+        ):
+            self.combo_shorts_output.addItem(self.i18n.t(f"shorts_out_menu_{code}"), code)
+        self.combo_shorts_output.blockSignals(False)
 
         self.btn_start.setText(self.i18n.t("btn_start"))
         self.btn_cancel.setText(self.i18n.t("btn_cancel_run"))
         self.btn_open_output.setText(self.i18n.t("btn_open_output"))
         self.btn_run_again.setText(self.i18n.t("btn_new_run"))
 
+        self._refresh_lang_badge()
+        self._refresh_ai_status_badge()
         self._refresh_track_pill_text()
-        self._refresh_shorts_mode_pill()
-        self._refresh_shorts_framing_pill()
-        self._refresh_shorts_output_pill()
-        self._refresh_bottom_info_line()
+        self._refresh_all_param_cards()
+        self._apply_mode_visuals()
 
     def _switch_mode(self, mode: str) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
@@ -707,24 +1097,176 @@ class KlipTaktWindow(QMainWindow):
         if mode == "shorts" and not self.settings.shorts_wizard_completed:
             wiz = ShortsWizardDialog(self.settings, self.i18n, parent=self)
             wiz.exec()
+            self._refresh_lang_badge()
+            self._refresh_ai_status_badge()
             self._refresh_bottom_info_line()
 
     def _apply_mode_visuals(self) -> None:
         is_rough = self.active_mode == "rough_cut"
+        is_ai_edit = self.active_mode == "ai_edit"
+        is_shorts = self.active_mode == "shorts"
+
         self.btn_mode_rough.setProperty("active", "true" if is_rough else "false")
-        self.btn_mode_shorts.setProperty("active", "false" if is_rough else "true")
-        for btn in (self.btn_mode_rough, self.btn_mode_shorts):
+        self.btn_mode_ai_edit.setProperty("active", "true" if is_ai_edit else "false")
+        self.btn_mode_shorts.setProperty("active", "true" if is_shorts else "false")
+        for btn in (self.btn_mode_rough, self.btn_mode_ai_edit, self.btn_mode_shorts):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
-        self.btn_track_summary.setVisible(self.current_video is not None)
-        self.btn_shorts_mode.setVisible((not is_rough) and self.current_video is not None)
-        self.btn_shorts_framing.setVisible((not is_rough) and self.current_video is not None)
-        self.btn_shorts_output.setVisible((not is_rough) and self.current_video is not None)
-        self._refresh_shorts_mode_pill()
-        self._refresh_shorts_framing_pill()
-        self._refresh_shorts_output_pill()
+        if is_rough:
+            self.param_stack.setCurrentIndex(0)
+            self.lbl_param_eyebrow.setText(self.i18n.t("section_rough_params"))
+        elif is_ai_edit:
+            self.param_stack.setCurrentIndex(1)
+            self.lbl_param_eyebrow.setText(self.i18n.t("section_ai_edit_params"))
+        elif is_shorts:
+            self.param_stack.setCurrentIndex(2)
+            self.lbl_param_eyebrow.setText(self.i18n.t("section_shorts_params"))
+
+        self._refresh_all_param_cards()
+        self._refresh_lang_badge()
+        self._refresh_ai_status_badge()
         self._refresh_bottom_info_line()
+
+    def _refresh_lang_badge(self) -> None:
+        raw = (self.settings.speech_lang or "auto").strip().lower()
+        code_txt = self.i18n.t("lang_badge_auto") if raw == "auto" else raw.upper()
+        self.btn_lang_badge.setText(self.i18n.t("lang_badge_fmt", lang=code_txt))
+
+    def _refresh_ai_status_badge(self) -> None:
+        if self.settings.shorts_wizard_completed and self.settings.shorts_engine == "ollama":
+            status = "ollama"
+            label = self.i18n.t("ai_badge_ollama", model=self.settings.ollama_model)
+        elif (
+            self.settings.shorts_wizard_completed
+            and self.settings.shorts_engine == "gemini"
+            and self.settings.resolved_gemini_key()
+        ):
+            status = "gemini"
+            label = self.i18n.t("ai_badge_gemini", model=self.settings.gemini_model)
+        else:
+            status = "off"
+            label = self.i18n.t("ai_badge_off")
+        self.btn_ai_status.setProperty("status", status)
+        self.btn_ai_status.setText(f"●  {label}")
+        self.btn_ai_status.style().unpolish(self.btn_ai_status)
+        self.btn_ai_status.style().polish(self.btn_ai_status)
+
+    def _on_ai_status_clicked(self) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        wiz = ShortsWizardDialog(self.settings, self.i18n, parent=self)
+        wiz.exec()
+        self._refresh_lang_badge()
+        self._refresh_ai_status_badge()
+        self._refresh_bottom_info_line()
+
+    def _refresh_all_param_cards(self) -> None:
+        # Rough Cut
+        r_prof = (
+            self.settings.cut_profile
+            if self.settings.cut_profile in ("tight", "balanced", "relaxed")
+            else "relaxed"
+        )
+        self._set_seg_active(self.btns_rough_profile, r_prof)
+        self.lbl_rough_profile_desc.setText(self.i18n.t(f"rough_profile_desc_{r_prof}"))
+
+        r_ed = (
+            self.settings.editor_format
+            if self.settings.editor_format in ("davinci", "premiere", "both")
+            else "davinci"
+        )
+        self._set_seg_active(self.btns_rough_editor, r_ed)
+        self.lbl_rough_editor_desc.setText(self.i18n.t(f"rough_editor_desc_{r_ed}"))
+
+        # AI Edit
+        agg = (
+            self.settings.ai_edit_aggressiveness
+            if self.settings.ai_edit_aggressiveness in ("light", "balanced", "strict")
+            else "balanced"
+        )
+        self._set_seg_active(self.btns_ai_agg, agg)
+        self.lbl_ai_agg_desc.setText(self.i18n.t(f"ai_agg_desc_{agg}"))
+
+        out_m = (
+            self.settings.ai_edit_output_mode
+            if self.settings.ai_edit_output_mode in ("cut", "disable")
+            else "cut"
+        )
+        self._set_seg_active(self.btns_ai_output_mode, out_m)
+        self.lbl_ai_mode_desc.setText(self.i18n.t(f"ai_mode_desc_{out_m}"))
+        self._set_seg_active(self.btns_ai_action_placeholder, "off")
+
+        # Shorts
+        s_style = "montage" if self.settings.shorts_style == "montage" else "story"
+        self._set_seg_active(self.btns_shorts_style, s_style)
+        self.lbl_shorts_style_desc.setText(self.i18n.t(f"shorts_style_desc_{s_style}"))
+
+        s_frame = (
+            self.settings.framing_mode
+            if self.settings.framing_mode in ("center", "podcast", "split_facecam")
+            else "center"
+        )
+        self._set_seg_active(self.btns_shorts_framing, s_frame)
+        self.lbl_shorts_framing_desc.setText(self.i18n.t(f"shorts_framing_desc_{s_frame}"))
+
+        s_out = (
+            self.settings.shorts_output_mode
+            if self.settings.shorts_output_mode
+            in ("mp4_only", "mp4_davinci", "mp4_premiere", "davinci_only", "premiere_only")
+            else "mp4_davinci"
+        )
+        self.combo_shorts_output.blockSignals(True)
+        idx = self.combo_shorts_output.findData(s_out)
+        if idx >= 0:
+            self.combo_shorts_output.setCurrentIndex(idx)
+        self.combo_shorts_output.blockSignals(False)
+        out_desc_key = (
+            "shorts_output_desc_xml"
+            if s_out in ("davinci_only", "premiere_only")
+            else "shorts_output_desc_mp4"
+        )
+        self.lbl_shorts_output_desc.setText(self.i18n.t(out_desc_key))
+
+    def _has_valid_ai_edit_llm(self) -> bool:
+        if not self.settings.shorts_wizard_completed:
+            return False
+        if self.settings.shorts_engine == "ollama":
+            return True
+        if self.settings.shorts_engine == "gemini":
+            return bool(self.settings.resolved_gemini_key())
+        return False
+
+    def _ensure_ai_edit_llm_ready(self) -> bool:
+        if self._has_valid_ai_edit_llm():
+            return True
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(self.i18n.t("ai_edit_llm_required_title"))
+        box.setText(self.i18n.t("ai_edit_llm_required_msg"))
+        btn_wiz = box.addButton(
+            self.i18n.t("ai_edit_btn_open_wizard"), QMessageBox.ButtonRole.AcceptRole
+        )
+        btn_set = box.addButton(
+            self.i18n.t("ai_edit_btn_open_settings"), QMessageBox.ButtonRole.ActionRole
+        )
+        box.addButton(self.i18n.t("btn_cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is btn_wiz:
+            wiz = ShortsWizardDialog(self.settings, self.i18n, parent=self)
+            wiz.exec()
+            self._refresh_bottom_info_line()
+        elif clicked is btn_set:
+            dlg = SettingsDialog(self.settings, self.i18n, parent=self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._retranslate_ui()
+        else:
+            return False
+
+        return self._has_valid_ai_edit_llm()
 
     def _refresh_bottom_info_line(self) -> None:
         if self.active_mode == "rough_cut":
@@ -745,7 +1287,7 @@ class KlipTaktWindow(QMainWindow):
                     profile=prof_map.get(self.settings.cut_profile, ""),
                 )
             )
-        else:
+        elif self.active_mode == "shorts":
             if self.settings.shorts_style == "montage":
                 self.lbl_bottom_info.setText(self.i18n.t("info_shorts_montage"))
                 return
@@ -757,6 +1299,39 @@ class KlipTaktWindow(QMainWindow):
             else:
                 eng_txt = self.i18n.t("engine_short_fast")
             self.lbl_bottom_info.setText(self.i18n.t("info_shorts", engine=eng_txt))
+        elif self.active_mode == "ai_edit":
+            if not self._has_valid_ai_edit_llm():
+                self.lbl_bottom_info.setText(self.i18n.t("info_ai_edit_needs_llm"))
+                return
+            ed_map = {
+                "davinci": self.i18n.t("editor_short_davinci"),
+                "premiere": self.i18n.t("editor_short_premiere"),
+                "both": self.i18n.t("editor_short_both"),
+            }
+            eng = self.settings.shorts_engine
+            if eng == "ollama":
+                eng_txt = self.i18n.t("engine_short_ollama", model=self.settings.ollama_model)
+            else:
+                eng_txt = self.i18n.t("engine_short_gemini")
+            agg = (
+                self.settings.ai_edit_aggressiveness
+                if self.settings.ai_edit_aggressiveness in ("light", "balanced", "strict")
+                else "balanced"
+            )
+            out_m = (
+                self.settings.ai_edit_output_mode
+                if self.settings.ai_edit_output_mode in ("cut", "disable")
+                else "cut"
+            )
+            self.lbl_bottom_info.setText(
+                self.i18n.t(
+                    "info_ai_edit",
+                    editor=ed_map.get(self.settings.editor_format, "DaVinci"),
+                    engine=eng_txt,
+                    agg=self.i18n.t(f"ai_edit_agg_{agg}"),
+                    mode=self.i18n.t(f"ai_edit_mode_{out_m}"),
+                )
+            )
 
     # ------------------------------------------------------------------
     # Video Loading & In-Place Audio Track Inspection
@@ -794,15 +1369,9 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_thumb.setPixmap(QPixmap())
         self.lbl_thumb.setText("▶")
 
-        self.btn_track_summary.setText(self.i18n.t("probing_tracks"))
+        self.lbl_audio_strip_value.setText(self.i18n.t("probing_tracks"))
         self.btn_track_summary.setEnabled(False)
-        self.btn_track_summary.setVisible(True)
-        self.btn_shorts_mode.setVisible(self.active_mode == "shorts")
-        self.btn_shorts_framing.setVisible(self.active_mode == "shorts")
-        self.btn_shorts_output.setVisible(self.active_mode == "shorts")
-        self._refresh_shorts_mode_pill()
-        self._refresh_shorts_framing_pill()
-        self._refresh_shorts_output_pill()
+        self._apply_mode_visuals()
 
         self.drop_zone.set_has_file(True)
         self.center_stack.setCurrentIndex(1)
@@ -849,32 +1418,33 @@ class KlipTaktWindow(QMainWindow):
         self._refresh_track_pill_text()
 
     def _on_inspect_failed(self, err: str) -> None:
-        self.btn_track_summary.setText("T1")
+        self.lbl_audio_strip_value.setText(self.i18n.t("audio_strip_single"))
         self.btn_track_summary.setEnabled(False)
 
     def _refresh_track_pill_text(self) -> None:
         if self.current_video is None:
+            self.lbl_audio_strip_value.setText("")
             return
         if not self.current_tracks:
-            self.btn_track_summary.setText(self.i18n.t("probing_tracks"))
+            self.lbl_audio_strip_value.setText(self.i18n.t("probing_tracks"))
             return
         if len(self.current_tracks) == 1:
-            self.btn_track_summary.setText(self.i18n.t("track_summary_single"))
+            self.lbl_audio_strip_value.setText(self.i18n.t("audio_strip_single"))
         elif self.secondary_speech_track_no is not None:
-            self.btn_track_summary.setText(
+            self.lbl_audio_strip_value.setText(
                 self.i18n.t(
-                    "track_summary_three",
-                    game=self.game_track_no or 1,
+                    "audio_strip_three",
                     mic=self.mic_track_no or 1,
+                    game=self.game_track_no or 1,
                     secondary=self.secondary_speech_track_no,
                 )
             )
         else:
-            self.btn_track_summary.setText(
+            self.lbl_audio_strip_value.setText(
                 self.i18n.t(
-                    "track_summary",
-                    game=self.game_track_no or 1,
+                    "audio_strip_two",
                     mic=self.mic_track_no or 1,
+                    game=self.game_track_no or 1,
                 )
             )
 
@@ -897,144 +1467,99 @@ class KlipTaktWindow(QMainWindow):
             if self.bottom_stack.currentIndex() == 2:
                 self.bottom_stack.setCurrentIndex(0)
 
-    def _refresh_shorts_mode_pill(self) -> None:
-        is_montage = self.settings.shorts_style == "montage"
-        mode_lbl = self.i18n.t(
-            "shorts_mode_short_montage" if is_montage else "shorts_mode_short_story"
-        )
-        self.btn_shorts_mode.setText(self.i18n.t("shorts_mode_pill_fmt", mode=mode_lbl))
-
-    def _open_shorts_mode_menu(self) -> None:
+    def _set_rough_profile(self, code: str) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
             return
-        is_montage = self.settings.shorts_style == "montage"
-        menu = QMenu(self)
-
-        story_prefix = "✓  " if not is_montage else "    "
-        montage_prefix = "✓  " if is_montage else "    "
-
-        act_story = QAction(story_prefix + self.i18n.t("shorts_menu_story"), menu)
-        act_story.setCheckable(True)
-        act_story.setChecked(not is_montage)
-
-        act_montage = QAction(montage_prefix + self.i18n.t("shorts_menu_montage"), menu)
-        act_montage.setCheckable(True)
-        act_montage.setChecked(is_montage)
-
-        menu.addAction(act_story)
-        menu.addAction(act_montage)
-
-        chosen = menu.exec(
-            self.btn_shorts_mode.mapToGlobal(self.btn_shorts_mode.rect().bottomLeft())
-        )
-        if chosen is act_story:
-            new_style = "story"
-        elif chosen is act_montage:
-            new_style = "montage"
-        else:
+        if code not in ("tight", "balanced", "relaxed"):
             return
-
-        if new_style != self.settings.shorts_style:
-            self.settings.shorts_style = new_style
+        if code != self.settings.cut_profile:
+            self.settings.cut_profile = code
             self.settings.save()
-        self._refresh_shorts_mode_pill()
+        self._refresh_all_param_cards()
         self._refresh_bottom_info_line()
         if self.bottom_stack.currentIndex() == 2:
             self.bottom_stack.setCurrentIndex(0)
 
-    def _refresh_shorts_framing_pill(self) -> None:
-        cur = self.settings.framing_mode
-        if cur not in ("center", "podcast", "split_facecam"):
-            cur = "center"
-        frame_lbl = self.i18n.t(f"shorts_framing_short_{cur}")
-        self.btn_shorts_framing.setText(self.i18n.t("shorts_framing_pill_fmt", frame=frame_lbl))
-
-    def _open_shorts_framing_menu(self) -> None:
+    def _set_rough_editor(self, code: str) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
             return
-        cur = self.settings.framing_mode
-        menu = QMenu(self)
-        action_map: dict[QAction, str] = {}
-
-        for code in ("center", "podcast", "split_facecam"):
-            active = cur == code
-            act = QAction(
-                ("✓  " if active else "    ") + self.i18n.t(f"shorts_framing_menu_{code}"),
-                menu,
-            )
-            act.setCheckable(True)
-            act.setChecked(active)
-            menu.addAction(act)
-            action_map[act] = code
-
-        chosen = menu.exec(
-            self.btn_shorts_framing.mapToGlobal(self.btn_shorts_framing.rect().bottomLeft())
-        )
-        new_mode = action_map.get(chosen)
-        if not new_mode:
+        if code not in ("davinci", "premiere", "both"):
             return
-
-        if new_mode != self.settings.framing_mode:
-            self.settings.framing_mode = new_mode
+        if code != self.settings.editor_format:
+            self.settings.editor_format = code
             self.settings.save()
-        self._refresh_shorts_framing_pill()
+        self._refresh_all_param_cards()
+        self._refresh_bottom_info_line()
         if self.bottom_stack.currentIndex() == 2:
             self.bottom_stack.setCurrentIndex(0)
 
-    def _refresh_shorts_output_pill(self) -> None:
-        valid = {
+    def _set_shorts_style(self, code: str) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        if code not in ("story", "montage"):
+            return
+        if code != self.settings.shorts_style:
+            self.settings.shorts_style = code
+            self.settings.save()
+        self._refresh_all_param_cards()
+        self._refresh_bottom_info_line()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
+
+    def _set_shorts_framing(self, code: str) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        if code not in ("center", "podcast", "split_facecam"):
+            return
+        if code != self.settings.framing_mode:
+            self.settings.framing_mode = code
+            self.settings.save()
+        self._refresh_all_param_cards()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
+
+    def _on_shorts_output_changed(self, _index: int) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        code = self.combo_shorts_output.currentData()
+        if code not in (
             "mp4_only",
             "mp4_davinci",
             "mp4_premiere",
             "davinci_only",
             "premiere_only",
-        }
-        cur = self.settings.shorts_output_mode
-        if cur not in valid:
-            cur = "mp4_davinci"
-        out_lbl = self.i18n.t(f"shorts_out_short_{cur}")
-        self.btn_shorts_output.setText(self.i18n.t("shorts_output_pill_fmt", out=out_lbl))
+        ):
+            return
+        if code != self.settings.shorts_output_mode:
+            self.settings.shorts_output_mode = code
+            self.settings.save()
+        self._refresh_all_param_cards()
+        self._refresh_bottom_info_line()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
 
-    def _open_shorts_output_menu(self) -> None:
+    def _set_ai_agg(self, code: str) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
             return
-        cur = self.settings.shorts_output_mode
-        menu = QMenu(self)
-
-        action_map: dict[QAction, str] = {}
-        mp4_group = ("mp4_only", "mp4_davinci", "mp4_premiere")
-        xml_group = ("davinci_only", "premiere_only")
-
-        for code in mp4_group:
-            active = cur == code
-            prefix = "✓  " if active else "    "
-            act = QAction(prefix + self.i18n.t(f"shorts_out_menu_{code}"), menu)
-            act.setCheckable(True)
-            act.setChecked(active)
-            menu.addAction(act)
-            action_map[act] = code
-
-        menu.addSeparator()
-
-        for code in xml_group:
-            active = cur == code
-            prefix = "✓  " if active else "    "
-            act = QAction(prefix + self.i18n.t(f"shorts_out_menu_{code}"), menu)
-            act.setCheckable(True)
-            act.setChecked(active)
-            menu.addAction(act)
-            action_map[act] = code
-
-        chosen = menu.exec(
-            self.btn_shorts_output.mapToGlobal(self.btn_shorts_output.rect().bottomLeft())
-        )
-        new_mode = action_map.get(chosen)
-        if not new_mode:
+        if code not in ("light", "balanced", "strict"):
             return
-        if new_mode != self.settings.shorts_output_mode:
-            self.settings.shorts_output_mode = new_mode
+        if code != self.settings.ai_edit_aggressiveness:
+            self.settings.ai_edit_aggressiveness = code
             self.settings.save()
-        self._refresh_shorts_output_pill()
+        self._refresh_all_param_cards()
+        self._refresh_bottom_info_line()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
+
+    def _set_ai_output_mode(self, code: str) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        if code not in ("cut", "disable"):
+            return
+        if code != self.settings.ai_edit_output_mode:
+            self.settings.ai_edit_output_mode = code
+            self.settings.save()
+        self._refresh_all_param_cards()
         self._refresh_bottom_info_line()
         if self.bottom_stack.currentIndex() == 2:
             self.bottom_stack.setCurrentIndex(0)
@@ -1081,6 +1606,10 @@ class KlipTaktWindow(QMainWindow):
                     return
                 self._refresh_bottom_info_line()
 
+        if self.active_mode == "ai_edit":
+            if not self._ensure_ai_edit_llm_ready():
+                return
+
         self._is_cancelling = False
         self.btn_cancel.setEnabled(True)
         self.progress_bar.setValue(2)
@@ -1096,6 +1625,7 @@ class KlipTaktWindow(QMainWindow):
             mic_track=self.mic_track_no,
             game_track=self.game_track_no,
             secondary_speech_track=self.secondary_speech_track_no,
+            edit_note=self.edit_ai_note.text().strip() if self.active_mode == "ai_edit" else "",
         )
         self._proc_worker.progress.connect(self._on_worker_progress)
         self._proc_worker.completed.connect(self._on_worker_completed)
@@ -1122,13 +1652,15 @@ class KlipTaktWindow(QMainWindow):
 
     def _set_controls_locked(self, locked: bool) -> None:
         self.btn_mode_rough.setEnabled(not locked)
+        self.btn_mode_ai_edit.setEnabled(not locked)
         self.btn_mode_shorts.setEnabled(not locked)
+        self.btn_lang_badge.setEnabled(not locked)
+        self.btn_ai_status.setEnabled(not locked)
         self.btn_settings.setEnabled(not locked)
         self.btn_remove_file.setEnabled(not locked)
         self.btn_track_summary.setEnabled((not locked) and len(self.current_tracks) >= 1)
-        self.btn_shorts_mode.setEnabled(not locked)
-        self.btn_shorts_framing.setEnabled(not locked)
-        self.btn_shorts_output.setEnabled(not locked)
+        self.param_stack.setEnabled(not locked)
+        self.box_ai_action_placeholder.setEnabled(False)
 
     def _on_worker_progress(self, pct: int, status_key: str, params: dict[str, Any]) -> None:
         if self._is_cancelling:
@@ -1153,7 +1685,7 @@ class KlipTaktWindow(QMainWindow):
                     saved=result["saved"],
                 )
             )
-        else:
+        elif mode == "shorts":
             count = int(result.get("count", 0))
             if count <= 0:
                 self.lbl_done_summary.setText(self.i18n.t("done_shorts_empty"))
@@ -1193,6 +1725,21 @@ class KlipTaktWindow(QMainWindow):
                 self.lbl_done_summary.setText(
                     f"{cur_txt}\n{self.i18n.t('shorts_ai_fallback_notice')}"
                 )
+        elif mode == "ai_edit":
+            summary = self.i18n.t(
+                "done_ai_edit",
+                raw_min=result["raw_min"],
+                cut_min=result["cut_min"],
+                dropped=result["dropped_blocks"],
+                win_ok=result["windows_processed"],
+                win_total=result["windows_total"],
+            )
+            failsafe = int(result.get("windows_kept_failsafe", 0))
+            if failsafe > 0:
+                summary += "\n" + self.i18n.t(
+                    "done_ai_edit_failsafe_notice", failsafe=failsafe
+                )
+            self.lbl_done_summary.setText(summary)
 
         self.bottom_stack.setCurrentIndex(2)
 

@@ -647,7 +647,12 @@ def analyze_action_peaks(
     per_second: list[dict[str, Any]] = []
     action_count = 0
     for sec, (r_db, p_db) in enumerate(zip(rms_list, peak_list)):
-        is_peak = (p_db >= peak_thresh) or (r_db >= rms_thresh)
+        lo = max(0, sec - 7)
+        hi = min(total_secs, sec + 8)
+        base_db = round(float(np.median(rms_arr[lo:hi])), 2)
+        delta_db = round(float(p_db - base_db), 2)
+        is_transient = (delta_db >= 9.0) and (p_db >= -26.0)
+        is_peak = (p_db >= peak_thresh) or (r_db >= rms_thresh) or is_transient
         if is_peak:
             action_count += 1
         per_second.append(
@@ -656,6 +661,8 @@ def analyze_action_peaks(
                 "zaman_damgasi": _mm_ss_floor(sec),
                 "rms_dbfs": r_db,
                 "peak_100ms_dbfs": p_db,
+                "local_baseline_db": base_db,
+                "transient_delta_db": delta_db,
                 "aksiyon_piki": bool(is_peak),
             }
         )

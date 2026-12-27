@@ -36,6 +36,7 @@ from core.transcriber import (
     WhisperTranscriber,
     build_transcript_cache_path,
     load_wav_as_numpy,
+    transcribe_in_subprocess,
 )
 
 
@@ -55,12 +56,12 @@ class CutProfile:
 CUT_PROFILES: dict[str, CutProfile] = {
     "tight": CutProfile(
         key="tight",
-        pad_start=0.25,
-        pad_end=0.30,
+        pad_start=0.45,
+        pad_end=0.55,
         max_silence=1.5,
-        merge_gap=1.0,
-        action_pre=3.0,
-        action_post=3.0,
+        merge_gap=2.0,
+        action_pre=5.5,
+        action_post=2.5,
         control_max_duration=45.0,
         focus_back=0.0,
     ),
@@ -69,9 +70,9 @@ CUT_PROFILES: dict[str, CutProfile] = {
         pad_start=0.55,
         pad_end=0.65,
         max_silence=4.0,
-        merge_gap=4.0,
-        action_pre=7.0,
-        action_post=5.0,
+        merge_gap=3.5,
+        action_pre=5.5,
+        action_post=2.5,
         control_max_duration=65.0,
         focus_back=0.0,
     ),
@@ -80,9 +81,9 @@ CUT_PROFILES: dict[str, CutProfile] = {
         pad_start=0.65,
         pad_end=0.75,
         max_silence=5.5,
-        merge_gap=5.5,
-        action_pre=10.0,
-        action_post=7.5,
+        merge_gap=5.0,
+        action_pre=5.5,
+        action_post=2.5,
         control_max_duration=90.0,
         focus_back=0.0,
     ),
@@ -208,6 +209,13 @@ def build_analysis_cache_path(
     return CACHE_DIR / f"rough_analysis_{digest}.json"
 
 
+def _cache_language_matches(requested_lang: str, cached_lang: str) -> bool:
+    req = (requested_lang or "").strip().lower()
+    if not req or req == "auto":
+        return True
+    return (cached_lang or "").strip().lower() == req
+
+
 def analyze_video_for_rough_cut(
     video_path: Path,
     mic_track: int | None = None,
@@ -219,6 +227,7 @@ def analyze_video_for_rough_cut(
     use_cache: bool = True,
     progress_callback: Callable[[float, str], None] | None = None,
     secondary_speech_track: int | None = None,
+    isolate_whisper_subprocess: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Run or load cached multi-track audio & Whisper word-timestamp analysis for rough cut."""
     ctrl = get_active_controller()
@@ -253,10 +262,12 @@ def analyze_video_for_rough_cut(
     if use_cache and cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            cached["video_yolu"] = str(resolved_video)
-            if progress_callback is not None:
-                progress_callback(0.80, "cache_hit")
-            return cache_path, cached
+            cached_lang = str((cached.get("transkript") or {}).get("dil") or "")
+            if _cache_language_matches(language, cached_lang):
+                cached["video_yolu"] = str(resolved_video)
+                if progress_callback is not None:
+                    progress_callback(0.80, "cache_hit")
+                return cache_path, cached
         except Exception:
             pass
 
@@ -354,6 +365,7 @@ def analyze_video_for_rough_cut(
         game_array, game_sr = load_wav_as_numpy(game_wav)
 
         mic_silences = analyze_mic_silences(mic_array, mic_sr, min_silence_sec=0.30)
+        sec_silences: dict[str, Any] | None = None
         check_cancelled("rough_cut", ctrl)
         if sec_idx is not None:
             sec_array, sec_sr = load_wav_as_numpy(sec_wav)
@@ -388,7 +400,10 @@ def analyze_video_for_rough_cut(
         if use_cache and tr_cache.is_file():
             try:
                 cached_tr = TranscriptResult.load_json(tr_cache)
-                if cached_tr.segments or cached_tr.checked_with_retry:
+                if (
+                    (cached_tr.segments or cached_tr.checked_with_retry)
+                    and _cache_language_matches(language, cached_tr.language)
+                ):
                     tr_res = cached_tr
                     if progress_callback is not None:
                         progress_callback(0.80, "cache_hit")
@@ -444,25 +459,38 @@ def analyze_video_for_rough_cut(
                     raise RuntimeError(
                         f"FFmpeg speech mix failed (exit {mix_ret}):\n{err_tail}"
                     )
-                whisper_audio, _ = load_wav_as_numpy(speech_mix_wav)
+                if not isolate_whisper_subprocess:
+                    whisper_audio, _ = load_wav_as_numpy(speech_mix_wav)
 
             if progress_callback is not None:
                 progress_callback(0.26, "transcribing")
-
-            transcriber = WhisperTranscriber(model_name=model_name, device=device)
 
             def _on_whisper_progress(ratio: float) -> None:
                 if progress_callback is not None:
                     progress_callback(0.26 + 0.54 * ratio, "transcribing")
 
-            tr_res = transcriber.transcribe_numpy(
-                audio_array=whisper_audio,
-                video_name=resolved_video.name,
-                language=language,
-                initial_prompt=initial_prompt,
-                progress_callback=_on_whisper_progress,
-            )
-            tr_res.save_json(tr_cache)
+            if isolate_whisper_subprocess:
+                target_wav = speech_mix_wav if sec_idx is not None else mic_wav
+                tr_res = transcribe_in_subprocess(
+                    wav_path=target_wav,
+                    output_json_path=tr_cache,
+                    video_name=resolved_video.name,
+                    model_name=model_name,
+                    device=device,
+                    language=language,
+                    initial_prompt=initial_prompt,
+                    progress_callback=_on_whisper_progress,
+                )
+            else:
+                transcriber = WhisperTranscriber(model_name=model_name, device=device)
+                tr_res = transcriber.transcribe_numpy(
+                    audio_array=whisper_audio,
+                    video_name=resolved_video.name,
+                    language=language,
+                    initial_prompt=initial_prompt,
+                    progress_callback=_on_whisper_progress,
+                )
+                tr_res.save_json(tr_cache)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
         if ctrl is not None and not work_dir.exists():
@@ -485,6 +513,8 @@ def analyze_video_for_rough_cut(
             "kelimeler": tr_res.all_words_legacy(),
         },
         "sessizlikler": silences,
+        "mic_sessizlikler": mic_silences,
+        "ikincil_sessizlikler": sec_silences,
         "oyun_enerji": game_energy,
     }
 
@@ -537,6 +567,7 @@ def build_rough_cut_plan(
 
     keep_zones = _compute_keep_zones(duration_sec, active_drops)
     clean_words = _filter_whisper_words(analysis_data["transkript"]["kelimeler"], active_drops)
+    has_transcript_words = bool(clean_words)
 
     clips: list[dict[str, Any]] = []
     focus_moments: list[float] = []
@@ -589,9 +620,11 @@ def build_rough_cut_plan(
             if group:
                 _append_speech_group(group, z_start, z_end, intervals)
 
-        # Dual-speech OR/union intervals (when secondary Discord track is enabled)
+        # Dual-speech OR/union intervals (fallback ONLY when Whisper transcript has no words;
+        # when words exist, they already come from the mic+Discord mix and raw RMS dip-noise
+        # must never glue onto real speech/action clips)
         union_speech = (analysis_data.get("sessizlikler") or {}).get("aktif_konusma_araliklari") or []
-        if union_speech:
+        if union_speech and not has_transcript_words:
             z_active: list[tuple[float, float]] = []
             for item in union_speech:
                 ab = max(z_start, float(item["baslangic"]))
@@ -632,6 +665,9 @@ def build_rough_cut_plan(
             c_peaks = [s for s in range(int(b), int(e) + 1) if s in peak_sec_set and b <= s <= e]
             c_focus = [t for t in focus_moments if b <= t <= e]
             dur = e - b
+            # Drop 0-word mic RMS noise (breaths, cup noise, keyboard clicks) when transcript exists
+            if has_transcript_words and len(c_words) == 0 and len(c_peaks) == 0:
+                continue
             if dur < 0.6 and len(c_peaks) == 0 and len(c_words) < 2:
                 continue
 

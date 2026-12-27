@@ -362,3 +362,126 @@ def test_three_track_nle_exports_t1mic_t2game_t3discord(tmp_path: Path) -> None:
     assert v1_clip is not None
     link_refs = [el.findtext("linkclipref") for el in v1_clip.findall("link")]
     assert link_refs == ["clipitem-v1-1", "clipitem-a1-1", "clipitem-a2-1", "clipitem-a3-1"]
+
+
+def test_disabled_clips_sync_across_three_audio_tracks(tmp_path: Path) -> None:
+    video = tmp_path / "ai_edit_3ch.mp4"
+    video.write_bytes(b"v")
+    media_3 = {
+        "width": 1920,
+        "height": 1080,
+        "fps_num": 60,
+        "fps_den": 1,
+        "fps_float": 60.0,
+        "total_frames": 3600,
+        "duration_sec": 60.0,
+        "audio_sources": 3,
+        "audio_channels": 2,
+        "audio_rate": 48000,
+        "ses_kanallari": [
+            {"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000},
+            {"akis_indeksi": 1, "kanal_no": 2, "ad": "Game", "channels": 2, "sample_rate": 48000, "bit_rate": 192000},
+            {"akis_indeksi": 2, "kanal_no": 3, "ad": "Discord", "channels": 2, "sample_rate": 48000, "bit_rate": 128000},
+        ],
+    }
+    plan_audio = {
+        "mikrofon_kanal_no": 1,
+        "oyun_kanal_no": 2,
+        "ikincil_konusma_kanal_no": 3,
+        "miks_kanal_no": None,
+    }
+    wav2 = tmp_path / "t2.wav"
+    wav3 = tmp_path / "t3.wav"
+    wav2.write_bytes(b"0" * 2048)
+    wav3.write_bytes(b"0" * 2048)
+    exported_aux = [
+        {
+            "asset_id": "r3",
+            "file_id": "file-aux-1",
+            "lane": -1,
+            "wav_path": wav2,
+            "fcpxml_uri": path_to_fcpxml_uri(wav2),
+            "premiere_uri": path_to_premiere_uri(wav2),
+            "channels": 2,
+            "sample_rate": 48000,
+            "kanal_no": 2,
+            "etiket_adi": "Oyun",
+            "audio_role": "effects",
+        },
+        {
+            "asset_id": "r4",
+            "file_id": "file-aux-2",
+            "lane": -2,
+            "wav_path": wav3,
+            "fcpxml_uri": path_to_fcpxml_uri(wav3),
+            "premiere_uri": path_to_premiere_uri(wav3),
+            "channels": 2,
+            "sample_rate": 48000,
+            "kanal_no": 3,
+            "etiket_adi": "Discord",
+            "audio_role": "dialogue",
+        },
+    ]
+    plan = {
+        "video_yolu": str(video),
+        "ses_kanallari": plan_audio,
+        "klipler": [
+            {"start_sec": 0.0, "end_sec": 8.0, "etiket": "Anlatim", "sebep": "Kept intro"},
+            {
+                "start_sec": 8.0,
+                "end_sec": 14.0,
+                "etiket": "AI-Eleme",
+                "sebep": "retake",
+                "disabled": True,
+                "drop_reason": "retake: duplicate intro",
+            },
+        ],
+    }
+
+    # DaVinci FCPXML v1.9: disabled clip has enabled="0" on spine + lane="-1" + lane="-2" + [AI-Eleme] marker
+    out_fcpxml = tmp_path / "ai_dis.fcpxml"
+    with (
+        mock.patch("exporters.davinci_fcpxml.probe_timeline_media", return_value=media_3),
+        mock.patch("exporters.davinci_fcpxml.detect_auxiliary_audio_tracks", return_value=[]),
+        mock.patch("exporters.davinci_fcpxml.export_auxiliary_wavs", return_value=exported_aux),
+    ):
+        export_davinci_fcpxml(plan, out_fcpxml)
+    dv_root = ET.fromstring(out_fcpxml.read_text(encoding="utf-8").split("<!DOCTYPE fcpxml>\n", 1)[1])
+    spine_clips = dv_root.findall(".//spine/asset-clip")
+    assert len(spine_clips) == 2
+    assert "enabled" not in spine_clips[0].attrib
+    for ac in spine_clips[0].findall("asset-clip"):
+        assert "enabled" not in ac.attrib
+    assert spine_clips[1].attrib.get("enabled") == "0"
+    for lane in ("-1", "-2"):
+        child = next(ac for ac in spine_clips[1].findall("asset-clip") if ac.attrib.get("lane") == lane)
+        assert child.attrib.get("enabled") == "0"
+    mk = spine_clips[1].find("marker")
+    assert mk is not None and mk.attrib["value"].startswith("[AI-Eleme]")
+    assert mk.attrib["note"] == "retake: duplicate intro"
+
+    # Premiere XMEML v5: disabled clip has <enabled>FALSE</enabled> on V1, A1, A2, A3 + symmetric <link>
+    out_xml = tmp_path / "ai_dis.xml"
+    with (
+        mock.patch("exporters.premiere_xml.probe_timeline_media", return_value=media_3),
+        mock.patch("exporters.premiere_xml.detect_auxiliary_audio_tracks", return_value=[]),
+        mock.patch("exporters.premiere_xml.export_auxiliary_wavs", return_value=exported_aux),
+    ):
+        export_premiere_xml(plan, out_xml)
+    pr_root = ET.fromstring(out_xml.read_text(encoding="utf-8").split("<!DOCTYPE xmeml>\n", 1)[1])
+    v1_clips = pr_root.findall("sequence/media/video/track[1]/clipitem")
+    assert [c.findtext("enabled") for c in v1_clips] == ["TRUE", "FALSE"]
+    assert v1_clips[1].findtext("marker/name").startswith("[AI-Eleme]")
+    assert v1_clips[1].findtext("marker/comment") == "retake: duplicate intro"
+    assert [el.findtext("linkclipref") for el in v1_clips[1].findall("link")] == [
+        "clipitem-v1-2",
+        "clipitem-a1-2",
+        "clipitem-a2-2",
+        "clipitem-a3-2",
+    ]
+    for a_idx in (1, 2, 3):
+        a_clips = pr_root.findall(f"sequence/media/audio/track[{a_idx}]/clipitem")
+        assert [c.findtext("enabled") for c in a_clips] == ["TRUE", "FALSE"]
+    seq_markers = pr_root.findall("sequence/marker")
+    assert seq_markers[1].findtext("name").startswith("[AI-Eleme]")
+    assert seq_markers[1].findtext("comment") == "retake: duplicate intro"

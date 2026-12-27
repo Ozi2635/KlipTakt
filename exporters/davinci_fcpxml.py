@@ -196,24 +196,26 @@ def export_davinci_fcpxml(
         label = str(clip.get("etiket", "Anlatim"))
         marker_counts[label] = marker_counts.get(label, 0) + 1
         reason = str(clip.get("sebep", ""))
+        is_disabled = bool(clip.get("disabled", False))
+        drop_reason = str(clip.get("drop_reason") or "").strip()
 
         offset_str = _frames_to_fcpxml_rational(offset_frames, fps_num, fps_den)
         start_str = _frames_to_fcpxml_rational(start_frame, fps_num, fps_den)
         dur_str = _frames_to_fcpxml_rational(dur_frames, fps_num, fps_den)
 
-        asset_clip = ET.SubElement(
-            spine,
-            "asset-clip",
-            {
-                "ref": "r2",
-                "offset": offset_str,
-                "name": f"Clip {added_clips:03d} [{label}]",
-                "start": start_str,
-                "duration": dur_str,
-                "format": "r1",
-                "tcFormat": "NDF",
-            },
-        )
+        spine_attrs: dict[str, str] = {
+            "ref": "r2",
+            "offset": offset_str,
+            "name": f"Clip {added_clips:03d} [{label}]",
+            "start": start_str,
+            "duration": dur_str,
+            "format": "r1",
+            "tcFormat": "NDF",
+        }
+        if is_disabled:
+            spine_attrs["enabled"] = "0"
+
+        asset_clip = ET.SubElement(spine, "asset-clip", spine_attrs)
 
         # Optional 9:16 Split-Screen Facecam (2-layer: V1 main 1416px + V2 lane="1" facecam 500px)
         split_info = clip.get("split_facecam") if vertical_9x16 else None
@@ -251,20 +253,19 @@ def export_davinci_fcpxml(
             bot_pct = max(0.0, ((src_h - (cam_y + cam_h)) / src_h) * 100.0)
             cam_scale = max(1.0, max(1080.0 / max(1.0, cam_w), bot_h / max(1.0, cam_h)))
 
-            cam_clip = ET.SubElement(
-                asset_clip,
-                "asset-clip",
-                {
-                    "ref": "r2",
-                    "lane": "1",
-                    "offset": start_str,
-                    "name": f"Clip {added_clips:03d} [Facecam V2]",
-                    "start": start_str,
-                    "duration": dur_str,
-                    "format": "r1",
-                    "tcFormat": "NDF",
-                },
-            )
+            cam_attrs: dict[str, str] = {
+                "ref": "r2",
+                "lane": "1",
+                "offset": start_str,
+                "name": f"Clip {added_clips:03d} [Facecam V2]",
+                "start": start_str,
+                "duration": dur_str,
+                "format": "r1",
+                "tcFormat": "NDF",
+            }
+            if is_disabled:
+                cam_attrs["enabled"] = "0"
+            cam_clip = ET.SubElement(asset_clip, "asset-clip", cam_attrs)
             cac = ET.SubElement(cam_clip, "adjust-crop", {"mode": "trim"})
             ET.SubElement(
                 cac,
@@ -331,31 +332,40 @@ def export_davinci_fcpxml(
         # Connected <asset-clip> elements MUST precede <marker> and satisfy:
         # child offset == parent start, child start == parent start, child duration == parent duration.
         for aux in exported_wavs:
-            ET.SubElement(
-                asset_clip,
-                "asset-clip",
-                {
-                    "ref": aux["asset_id"],
-                    "lane": str(aux["lane"]),
-                    "offset": start_str,
-                    "name": f"Clip {added_clips:03d} [{aux['etiket_adi']}]",
-                    "start": start_str,
-                    "duration": dur_str,
-                    "audioRole": aux["audio_role"],
-                },
-            )
+            aux_attrs: dict[str, str] = {
+                "ref": aux["asset_id"],
+                "lane": str(aux["lane"]),
+                "offset": start_str,
+                "name": f"Clip {added_clips:03d} [{aux['etiket_adi']}]",
+                "start": start_str,
+                "duration": dur_str,
+                "audioRole": aux["audio_role"],
+            }
+            if is_disabled:
+                aux_attrs["enabled"] = "0"
+            ET.SubElement(asset_clip, "asset-clip", aux_attrs)
             connected_audio_clips += 1
 
-        marker_attrs: dict[str, str] = {
-            "start": start_str,
-            "duration": frame_dur,
-            "value": f"[{label}] {_short_marker_title(reason)}",
-            "note": reason,
-        }
-        if label == "Aksiyon":
-            marker_attrs["completed"] = "1"
-        elif label == "Kontrol":
-            marker_attrs["completed"] = "0"
+        if is_disabled:
+            note_txt = drop_reason or reason or "AI-Eleme"
+            marker_attrs: dict[str, str] = {
+                "start": start_str,
+                "duration": frame_dur,
+                "value": f"[AI-Eleme] {_short_marker_title(note_txt)}",
+                "note": note_txt,
+                "completed": "0",
+            }
+        else:
+            marker_attrs = {
+                "start": start_str,
+                "duration": frame_dur,
+                "value": f"[{label}] {_short_marker_title(reason)}",
+                "note": reason,
+            }
+            if label == "Aksiyon":
+                marker_attrs["completed"] = "1"
+            elif label == "Kontrol":
+                marker_attrs["completed"] = "0"
 
         ET.SubElement(asset_clip, "marker", marker_attrs)
         offset_frames += dur_frames

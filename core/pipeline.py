@@ -18,6 +18,12 @@ from core.cancellation import (
     set_active_controller,
 )
 from core.rough_cut import analyze_video_for_rough_cut, build_rough_cut_plan
+from core.ai_edit import (
+    DEFAULT_GEMINI_MODEL,
+    build_ai_edit_blocks,
+    build_ai_edit_plan,
+    run_ai_block_selection,
+)
 from core.shorts_ai import (
     SelectedShortClip,
     select_clips_fast_no_ai,
@@ -97,7 +103,7 @@ class ShortsConfig:
     shorts_output_mode: str = "mp4_davinci"
     ollama_model: str = "qwen2.5:7b"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = DEFAULT_GEMINI_MODEL
     initial_prompt: str = ""
     subtitle_margin_v: int = 520
     txt_labels: dict[str, str] = field(default_factory=dict)
@@ -633,6 +639,143 @@ def run_shorts_pipeline(
             "ai_fallback_reason": (
                 fallback_reason_holder[0] if fallback_reason_holder else ""
             ),
+        }
+    finally:
+        if controller is not None:
+            set_active_controller(prev_ctrl)
+
+
+@dataclass
+class AIEditConfig:
+    output_dir: Path
+    aggressiveness: str = "balanced"  # "light" | "balanced" | "strict"
+    output_mode: str = "cut"  # "cut" | "disable"
+    edit_note: str = ""
+    ai_engine: str = "ollama"  # "ollama" | "gemini"
+    ollama_model: str = "qwen2.5:7b"
+    gemini_api_key: str = ""
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    export_format: str = "davinci"  # "davinci" | "premiere" | "both"
+    speech_lang: str = "auto"
+    hardware: str = "auto"
+    initial_prompt: str = ""
+    speech_track: int | None = None
+    secondary_speech_track: int | None = None
+    game_track: int | None = None
+    model_name: str = "large-v3"
+    use_cache: bool = True
+    ollama_url: str = "http://127.0.0.1:11434"
+
+
+def run_ai_edit_pipeline(
+    video_path: Path,
+    config: AIEditConfig,
+    controller: ProcessController | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Execute isolated AI Edit analysis (with subprocess Whisper VRAM isolation),
+    windowed LLM drop selection, dedicated plan caching, and NLE XML export.
+    """
+    prev_ctrl = get_active_controller()
+    if controller is not None:
+        set_active_controller(controller)
+    try:
+        eff_ctrl = controller if controller is not None else prev_ctrl
+        check_cancelled("ai_edit", eff_ctrl)
+
+        out_dir = Path(config.output_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        def _on_stage(ratio: float, stage_key: str) -> None:
+            status_map = {
+                "extracting_audio": "status_extracting_audio",
+                "analyzing_peaks": "status_analyzing_peaks",
+                "transcribing": "status_transcribing",
+                "cache_hit": "status_cache_hit",
+            }
+            _emit(
+                progress_callback,
+                int(round(ratio * 55)),
+                status_map.get(stage_key, "status_transcribing"),
+            )
+
+        _, analysis_data = analyze_video_for_rough_cut(
+            video_path=video_path,
+            mic_track=config.speech_track,
+            game_track=config.game_track,
+            secondary_speech_track=config.secondary_speech_track,
+            language=config.speech_lang,
+            model_name=config.model_name,
+            device=config.hardware,
+            initial_prompt=config.initial_prompt,
+            use_cache=config.use_cache,
+            progress_callback=_on_stage,
+            isolate_whisper_subprocess=True,
+        )
+
+        check_cancelled("ai_edit", eff_ctrl)
+        _emit(progress_callback, 58, "status_ai_selecting")
+        blocks = build_ai_edit_blocks(analysis_data)
+        spoken_lang = str((analysis_data.get("transkript") or {}).get("dil") or config.speech_lang)
+
+        selection = run_ai_block_selection(
+            blocks=blocks,
+            engine=config.ai_engine,
+            aggressiveness=config.aggressiveness,
+            edit_note=config.edit_note,
+            ollama_model=config.ollama_model,
+            ollama_url=config.ollama_url,
+            gemini_api_key=config.gemini_api_key,
+            gemini_model=config.gemini_model,
+            spoken_lang=spoken_lang,
+            progress_callback=lambda r: _emit(
+                progress_callback,
+                58 + int(round(r * 28)),
+                "status_ai_selecting",
+            ),
+        )
+
+        check_cancelled("ai_edit", eff_ctrl)
+        _emit(progress_callback, 88, "status_planning")
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        stem = video_path.stem
+        plan_path = CACHE_DIR / f"{stem}_ai_edit_plan.json"
+        plan = build_ai_edit_plan(
+            analysis_data=analysis_data,
+            selection=selection,
+            output_plan_path=plan_path,
+            output_mode=config.output_mode,
+            aggressiveness=config.aggressiveness,
+            edit_note=config.edit_note,
+        )
+
+        _emit(progress_callback, 92, "status_exporting_xml")
+        check_cancelled("ai_edit_export", eff_ctrl)
+        fmt = config.export_format
+        if fmt in {"davinci", "both"}:
+            fcpxml_out = out_dir / f"{stem}_ai_edit.fcpxml"
+            export_davinci_fcpxml(plan, fcpxml_out, reuse_wav=True)
+
+        if fmt in {"premiere", "both"}:
+            xml_out = out_dir / f"{stem}_ai_edit_premiere.xml"
+            export_premiere_xml(plan, xml_out, reuse_wav=True)
+
+        _emit(progress_callback, 100, "status_exporting_xml")
+        summary = plan["ozet"]
+        ai_summary = plan["ai_ozet"]
+        return {
+            "clips": summary["klip_sayisi"],
+            "dropped_blocks": ai_summary["elenen_blok"],
+            "kept_blocks": ai_summary["korunan_blok"],
+            "raw_min": f"{summary['ham_sure_dk']:.1f}",
+            "cut_min": f"{summary['kaba_kurgu_sure_dk']:.1f}",
+            "saved": f"{summary['kazanc_yuzde']:.0f}",
+            "windows_total": ai_summary["windows_total"],
+            "windows_processed": ai_summary["windows_processed"],
+            "windows_kept_failsafe": ai_summary["windows_kept_failsafe"],
+            "last_error": ai_summary.get("last_error", ""),
+            "output_mode": ai_summary["output_mode"],
+            "output_dir": str(out_dir),
         }
     finally:
         if controller is not None:
