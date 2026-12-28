@@ -26,6 +26,7 @@ from core.ai_edit import (
     _resolve_overlap_votes,
     build_ai_edit_blocks,
     build_ai_edit_plan,
+    protect_intro_outro,
     select_drops_gemini,
     select_drops_ollama,
 )
@@ -786,3 +787,151 @@ def test_multiwindow_language_vote_and_cache_language_guard(tmp_path: Path) -> N
             )
             assert mock_sub.call_count == 1
             assert data2["transkript"]["dil"] == "tr"
+
+
+def test_ai_edit_reaction_preroll_bridge_and_record_start_guard(tmp_path: Path) -> None:
+    vid = tmp_path / "reaction_bridge.mp4"
+    # Block 1 starts late at t=14.0s (record-start guard: must NOT pull 4s of startup dead air)
+    # Block 2 starts at t=21.0s after ~4.6s gap (< 8.0s: must NOT trigger reaction pre-roll)
+    # Block 3 starts at t=34.0s after ~10.6s gap (>= 8.0s: MUST trigger profile reaction pre-roll)
+    words = (
+        _make_words(14.0, 6, step=0.40)
+        + _make_words(21.0, 6, step=0.40)
+        + _make_words(34.0, 5, step=0.40)
+    )
+    analysis = _make_analysis(vid, 45.0, words, mic_track=1, game_track=2)
+
+    expected_prerolls = {
+        "strict": 3.0,
+        "balanced": 4.0,
+        "light": 4.5,
+    }
+    for agg, preroll_sec in expected_prerolls.items():
+        blocks = build_ai_edit_blocks(analysis, aggressiveness=agg)
+        assert len(blocks) == 3
+
+        # 1) Record-start first block never bloats backward
+        assert blocks[0].start_sec == pytest.approx(14.0)
+        assert blocks[0].preroll_sec == pytest.approx(0.0)
+
+        # 2) Short (< 8s) conversational gap never triggers pre-roll
+        assert blocks[1].start_sec == pytest.approx(21.0)
+        assert blocks[1].preroll_sec == pytest.approx(0.0)
+
+        # 3) >= 8s silence rescues silent focus/aiming before reaction
+        assert blocks[2].speech_start_sec == pytest.approx(34.0)
+        assert blocks[2].start_sec == pytest.approx(34.0 - preroll_sec)
+        assert blocks[2].preroll_sec == pytest.approx(preroll_sec)
+
+        prompt = _build_window_prompt(blocks, aggressiveness=agg)
+        assert f"reaction_preroll:{preroll_sec:.1f}s" in prompt
+
+        # Verify downstream plan builder (both 'cut' and 'disable') never trims pre-roll back
+        sel = AIEditSelection(blocks=blocks, dropped_ids={}, windows_total=1, windows_processed=1)
+        for mode in ("cut", "disable"):
+            plan = build_ai_edit_plan(
+                analysis,
+                sel,
+                tmp_path / f"plan_{agg}_{mode}.json",
+                output_mode=mode,
+                aggressiveness=agg,
+            )
+            assert plan["klipler"][0]["start_sec"] == pytest.approx(14.0 - 0.45)
+            assert plan["klipler"][-1]["start_sec"] == pytest.approx(34.0 - preroll_sec)
+
+
+def test_protect_intro_outro_strict_mode_cut_and_disable(tmp_path: Path) -> None:
+    vid = tmp_path / "bookend.mp4"
+    analysis = _make_analysis(vid, 75.0, [], mic_track=1, game_track=2)
+    blocks = [
+        AIEditBlock(1, 0.3, 1.1, "Ee alo", 2),  # tiny mic-check noise -> stays droppable
+        AIEditBlock(2, 2.5, 9.0, "Hepinize merhaba arkadaşlar, bugün yeni haritayı deniyoruz.", 9),
+        AIEditBlock(3, 12.0, 21.0, "Bir maç daha atayım bakalım ne çıkacak.", 8),
+        AIEditBlock(4, 22.0, 31.0, "Yoruldum ya menüde beklemekten sıkıldım.", 7),
+        AIEditBlock(5, 34.0, 46.0, "Şuradan sağ kanattan tam kafasına vurdum harika oldu!", 9, action_level="high"),
+        AIEditBlock(6, 55.0, 62.0, "İzlediğiniz için teşekkürler arkadaşlar, bir sonraki videoda görüşürüz!", 9),
+    ]
+
+    # LLM in strict mode tries to drop noise #1, valid intro #2, middle meta #3-#4, and valid outro #6
+    llm_resp = {
+        "message": {
+            "content": json.dumps(
+                {
+                    "drops": [
+                        {"id": 1, "reason": "filler"},
+                        {"id": 2, "reason": "off_topic"},
+                        {"id": 3, "reason": "off_topic"},
+                        {"id": 4, "reason": "off_topic"},
+                        {"id": 6, "reason": "off_topic"},
+                    ]
+                }
+            )
+        }
+    }
+    with mock.patch("urllib.request.urlopen", return_value=_fake_http_response(llm_resp)):
+        sel = select_drops_ollama(blocks, aggressiveness="strict")
+
+    assert 1 in sel.dropped_ids       # brief 'ee/alo' noise stays dropped
+    assert 2 not in sel.dropped_ids   # valid opening greeting/hook is protected!
+    assert 3 in sel.dropped_ids and 4 in sel.dropped_ids
+    assert 5 not in sel.dropped_ids
+    assert 6 not in sel.dropped_ids   # valid closing sign-off is protected!
+
+    # Compatible with both 'cut' and 'disable' timeline modes
+    cut_plan = build_ai_edit_plan(analysis, sel, tmp_path / "strict_cut.json", output_mode="cut", aggressiveness="strict")
+    kept_cut_ids = [bid for clip in cut_plan["klipler"] for bid in clip["block_ids"]]
+    assert 2 in kept_cut_ids and 6 in kept_cut_ids and 1 not in kept_cut_ids
+
+    dis_plan = build_ai_edit_plan(analysis, sel, tmp_path / "strict_dis.json", output_mode="disable", aggressiveness="strict")
+    active_dis_ids = [bid for clip in dis_plan["klipler"] if not clip["disabled"] for bid in clip["block_ids"]]
+    disabled_dis_ids = [bid for clip in dis_plan["klipler"] if clip["disabled"] for bid in clip["block_ids"]]
+    assert 2 in active_dis_ids and 6 in active_dis_ids
+    assert 1 in disabled_dis_ids and 3 in disabled_dis_ids and 4 in disabled_dis_ids
+
+    # Protective user note keeps intro locked, whereas explicit intro-drop note relaxes intro lock
+    raw_drops = {1: "filler", 2: "user_note", 3: "off_topic", 4: "off_topic", 6: "off_topic"}
+    kept_with_protect_note = protect_intro_outro(blocks, raw_drops, edit_note="Girişi atma, koru")
+    assert 2 not in kept_with_protect_note
+
+    dropped_with_skip_note = protect_intro_outro(blocks, raw_drops, edit_note="Girişi at, direkt aksiyona gir")
+    assert 2 in dropped_with_skip_note
+    assert 6 not in dropped_with_skip_note
+
+    # Trailing matchmaking queue/menu wait must NOT be locked as a valid closing block
+    queue_tail_blocks = blocks[:-1] + [
+        AIEditBlock(6, 54.0, 72.0, "Eşleştirme kuyruğunda hala maç arıyor bekliyoruz lobide.", 8),
+    ]
+    queue_guarded = protect_intro_outro(queue_tail_blocks, {6: "dead_air"})
+    assert 6 in queue_guarded
+
+
+def test_universal_prompt_calibration_rules() -> None:
+    blocks = [
+        AIEditBlock(1, 0.0, 6.0, "Merhaba arkadaşlar bugün başlıyoruz.", 5),
+        AIEditBlock(2, 16.0, 20.0, "Tam isabet!", 2, raw_start_sec=20.0),
+    ]
+    strict_prompt = _build_window_prompt(
+        blocks,
+        aggressiveness="strict",
+        edit_note="Kuyruk beklemelerini kesinlikle çıkar",
+        spoken_lang="tr",
+    )
+
+    # 1. Setup -> Payoff context continuity
+    assert "Setup->Payoff" in strict_prompt and "Setup->Payoff" in _SYSTEM_PROMPT
+    assert "1-sentence leading setup context" in strict_prompt
+
+    # 2. Short high-energy reaction > long tangential side monologue
+    assert "Short Reaction > Long Side Monologue" in strict_prompt
+    assert "reaction_preroll" in strict_prompt
+
+    # 3. In-recording meta-chatter & repetition filtering (without 'slow intros' auto-drop bug)
+    assert "bir maç/posta daha atayım" in strict_prompt
+    assert "bir şeyler çıkarsa kapanışa geçeriz" in strict_prompt
+    assert "yoruldum" in strict_prompt
+    assert "matchmaking queue or menu waiting" in strict_prompt
+    assert "slow intros" not in strict_prompt
+
+    # 4. Custom user edit note absolute priority
+    assert "ABSOLUTE OVERRIDE PRIORITY" in strict_prompt
+    assert "User Edit Note Absolute Priority" in strict_prompt

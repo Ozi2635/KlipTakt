@@ -24,7 +24,7 @@ from core.cancellation import (
 from core.logging_utils import append_diag_log
 from core.shorts_ai import SelectedShortClip
 
-END_BREATHING_PAD_SEC = 0.5
+END_BREATHING_PAD_SEC = 0.0
 
 GPU_ENCODER_CANDIDATES: tuple[str, ...] = ("h264_nvenc", "h264_amf", "h264_qsv")
 CPU_ENCODER: str = "libx264"
@@ -232,6 +232,47 @@ def _crop_x_expr(crop_x: float) -> str:
     return f"max(0\\,min(iw-1080\\,round(iw*{cx:.4f}-540)))"
 
 
+def _normalize_render_shots(
+    reframe_shots: list[Any] | None,
+    duration_sec: float,
+) -> list[tuple[float, float, Any]]:
+    """Build a gapless, overlap-free [(start_sec, end_sec, shot), ...] timeline over [0.0, duration_sec]
+    so multi-shot FFmpeg trim/concat never drops or duplicates frames across transitions.
+    """
+    raw = [
+        s
+        for s in (reframe_shots or [])
+        if float(s.end_sec) > float(s.start_sec) and float(s.start_sec) < duration_sec
+    ]
+    if not raw:
+        return []
+
+    timeline: list[tuple[float, float, Any]] = []
+    cursor = 0.0
+    min_shot_dur = 0.05  # >= ~1.5 frames at 30fps
+
+    for idx, shot in enumerate(raw):
+        s_t = 0.0 if not timeline else cursor
+        is_last = idx == len(raw) - 1
+        e_t = duration_sec if is_last else min(duration_sec, round(float(shot.end_sec), 3))
+        if e_t - s_t < min_shot_dur:
+            if is_last and timeline:
+                ps, _, pshot = timeline[-1]
+                timeline[-1] = (ps, duration_sec, pshot)
+            continue
+        timeline.append((round(s_t, 3), round(e_t, 3), shot))
+        cursor = round(e_t, 3)
+        if cursor >= duration_sec - min_shot_dur and not is_last:
+            ps, _, pshot = timeline[-1]
+            timeline[-1] = (ps, duration_sec, pshot)
+            break
+
+    if timeline and timeline[-1][1] < duration_sec:
+        ps, _, pshot = timeline[-1]
+        timeline[-1] = (ps, duration_sec, pshot)
+    return timeline
+
+
 def _resolve_audio_streams(
     audio_stream_indices: list[int] | None,
     secondary_speech_track: int | None = None,
@@ -274,7 +315,7 @@ def render_short_video(
     duration_sec = min(59.8, round(max(1.0, raw_duration), 3))
 
     unique_streams = _resolve_audio_streams(audio_stream_indices, secondary_speech_track)
-    valid_shots = [s for s in (reframe_shots or []) if float(s.end_sec) > float(s.start_sec)]
+    shot_timeline = _normalize_render_shots(reframe_shots, duration_sec)
 
     def _build_shot_filter_chain(src_label: str, idx: int, shot: Any, out_label: str) -> list[str]:
         layout = getattr(shot, "layout_type", "studio_full")
@@ -320,16 +361,20 @@ def render_short_video(
         ]
 
     # Backward-compatible facecam_layout -> single split_facecam shot
-    if not valid_shots and facecam_layout is not None:
+    if not shot_timeline and facecam_layout is not None:
         from types import SimpleNamespace
 
-        valid_shots = [
-            SimpleNamespace(
-                start_sec=0.0,
-                end_sec=duration_sec,
-                crop_x=float(facecam_layout.main_crop_x),
-                layout_type="split_facecam",
-                cam_box=tuple(facecam_layout.cam_box),
+        shot_timeline = [
+            (
+                0.0,
+                duration_sec,
+                SimpleNamespace(
+                    start_sec=0.0,
+                    end_sec=duration_sec,
+                    crop_x=float(facecam_layout.main_crop_x),
+                    layout_type="split_facecam",
+                    cam_box=tuple(facecam_layout.cam_box),
+                ),
             )
         ]
 
@@ -359,26 +404,26 @@ def render_short_video(
 
         has_special_layout = any(
             getattr(s, "layout_type", "studio_full") in ("split_facecam", "screen_fit")
-            for s in valid_shots
+            for _, _, s in shot_timeline
         )
 
-        if len(valid_shots) >= 2 or has_special_layout:
-            if len(valid_shots) == 1:
-                fc_parts = _build_shot_filter_chain("0:v:0", 0, valid_shots[0], "vcat")
+        if len(shot_timeline) >= 2 or has_special_layout:
+            if len(shot_timeline) == 1:
+                fc_parts = _build_shot_filter_chain("0:v:0", 0, shot_timeline[0][2], "vcat")
             else:
-                split_labels = "".join(f"[vsrc{i}]" for i in range(len(valid_shots)))
-                fc_parts = [f"[0:v:0]split={len(valid_shots)}{split_labels}"]
-                for i, shot in enumerate(valid_shots):
-                    s_t = max(0.0, float(shot.start_sec))
-                    e_t = (
-                        duration_sec
-                        if i == len(valid_shots) - 1
-                        else min(duration_sec, max(s_t + 0.1, float(shot.end_sec)))
-                    )
-                    fc_parts.append(f"[vsrc{i}]trim=start={s_t:.3f}:end={e_t:.3f},setpts=PTS-STARTPTS[vt{i}]")
+                split_labels = "".join(f"[vsrc{i}]" for i in range(len(shot_timeline)))
+                fc_parts = [f"[0:v:0]split={len(shot_timeline)}{split_labels}"]
+                for i, (s_t, e_t, shot) in enumerate(shot_timeline):
+                    if i == len(shot_timeline) - 1:
+                        # Open-ended final trim preserves every decoded frame right up to -t duration_sec
+                        fc_parts.append(f"[vsrc{i}]trim=start={s_t:.3f},setpts=PTS-STARTPTS[vt{i}]")
+                    else:
+                        fc_parts.append(
+                            f"[vsrc{i}]trim=start={s_t:.3f}:end={e_t:.3f},setpts=PTS-STARTPTS[vt{i}]"
+                        )
                     fc_parts.extend(_build_shot_filter_chain(f"vt{i}", i, shot, f"vs{i}"))
-                cat_in = "".join(f"[vs{i}]" for i in range(len(valid_shots)))
-                fc_parts.append(f"{cat_in}concat=n={len(valid_shots)}:v=1:a=0[vcat]")
+                cat_in = "".join(f"[vs{i}]" for i in range(len(shot_timeline)))
+                fc_parts.append(f"{cat_in}concat=n={len(shot_timeline)}:v=1:a=0[vcat]")
 
             if use_ass:
                 fc_parts.append("[vcat]ass=sub_01.ass[vout]")
@@ -424,7 +469,11 @@ def render_short_video(
                     ]
                 )
         else:
-            cx_expr = _crop_x_expr(float(valid_shots[0].crop_x)) if len(valid_shots) == 1 else "(iw-1080)/2"
+            cx_expr = (
+                _crop_x_expr(float(shot_timeline[0][2].crop_x))
+                if len(shot_timeline) == 1
+                else "(iw-1080)/2"
+            )
             filters = [
                 "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos",
                 f"crop=1080:1920:{cx_expr}:(ih-1920)/2",

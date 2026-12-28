@@ -5,10 +5,12 @@ without re-running FFmpeg extraction or faster-whisper transcription.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import shutil
@@ -31,6 +33,7 @@ from core.audio_analyzer import (
     merge_speech_activity_union,
     probe_media,
 )
+from core.logging_utils import append_diag_log
 from core.transcriber import (
     TranscriptResult,
     WhisperTranscriber,
@@ -38,6 +41,12 @@ from core.transcriber import (
     load_wav_as_numpy,
     transcribe_in_subprocess,
 )
+
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_REACTION_SILENCE_THRESHOLD_SEC: float = 8.0
+DEFAULT_REACTION_PREROLL_SEC: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -51,6 +60,8 @@ class CutProfile:
     action_post: float
     control_max_duration: float
     focus_back: float = 0.0
+    reaction_silence_threshold_sec: float = DEFAULT_REACTION_SILENCE_THRESHOLD_SEC
+    reaction_preroll_sec: float = DEFAULT_REACTION_PREROLL_SEC
 
 
 CUT_PROFILES: dict[str, CutProfile] = {
@@ -64,6 +75,8 @@ CUT_PROFILES: dict[str, CutProfile] = {
         action_post=2.5,
         control_max_duration=45.0,
         focus_back=0.0,
+        reaction_silence_threshold_sec=8.0,
+        reaction_preroll_sec=3.0,
     ),
     "balanced": CutProfile(
         key="balanced",
@@ -75,6 +88,8 @@ CUT_PROFILES: dict[str, CutProfile] = {
         action_post=2.5,
         control_max_duration=65.0,
         focus_back=0.0,
+        reaction_silence_threshold_sec=8.0,
+        reaction_preroll_sec=4.0,
     ),
     "relaxed": CutProfile(
         key="relaxed",
@@ -86,8 +101,185 @@ CUT_PROFILES: dict[str, CutProfile] = {
         action_post=2.5,
         control_max_duration=90.0,
         focus_back=0.0,
+        reaction_silence_threshold_sec=8.0,
+        reaction_preroll_sec=4.5,
     ),
 }
+
+
+@dataclass(frozen=True)
+class RoughCutCandidateSegment:
+    """Pre-merge Rough Cut segment (speech or game action) in local [0, clip_duration] coordinates."""
+
+    start_sec: float
+    end_sec: float
+    kind: str = "speech"  # "speech" | "action"
+    raw_start_sec: float | None = None
+    raw_end_sec: float | None = None
+
+    @property
+    def eff_raw_start(self) -> float:
+        return float(self.raw_start_sec) if self.raw_start_sec is not None else float(self.start_sec)
+
+    @property
+    def eff_raw_end(self) -> float:
+        return float(self.raw_end_sec) if self.raw_end_sec is not None else float(self.end_sec)
+
+
+@dataclass(frozen=True)
+class ReactionPrerollResult:
+    """Deterministic output and telemetry of apply_reaction_preroll."""
+
+    intervals: list[tuple[float, float]]
+    triggered_count: int
+    rescued_sec: float
+    trigger_speech_starts: list[float]
+
+
+def resolve_profile_reaction_params(
+    profile_key: str | None = None,
+    custom_params: dict[str, float] | None = None,
+) -> tuple[float, float]:
+    """Return (reaction_silence_threshold_sec, reaction_preroll_sec) for a profile or standalone default."""
+    overrides = custom_params or {}
+    if profile_key and profile_key in CUT_PROFILES:
+        prof = CUT_PROFILES[profile_key]
+        def_thresh = prof.reaction_silence_threshold_sec
+        def_preroll = prof.reaction_preroll_sec
+    else:
+        def_thresh = DEFAULT_REACTION_SILENCE_THRESHOLD_SEC
+        def_preroll = DEFAULT_REACTION_PREROLL_SEC
+
+    thresh = max(0.0, float(overrides.get("reaction_silence_threshold_sec", def_thresh)))
+    preroll = max(0.0, float(overrides.get("reaction_preroll_sec", def_preroll)))
+    return thresh, preroll
+
+
+def _coerce_candidate_segment(
+    item: RoughCutCandidateSegment | Sequence[Any],
+) -> RoughCutCandidateSegment:
+    if isinstance(item, RoughCutCandidateSegment):
+        return item
+    seq = list(item)
+    if len(seq) < 2:
+        raise ValueError(f"Expected at least (start, end), got {item!r}")
+    kind = str(seq[2]) if len(seq) >= 3 else "speech"
+    raw_s = float(seq[3]) if len(seq) >= 4 and seq[3] is not None else None
+    raw_e = float(seq[4]) if len(seq) >= 5 and seq[4] is not None else None
+    return RoughCutCandidateSegment(
+        start_sec=float(seq[0]),
+        end_sec=float(seq[1]),
+        kind=kind,
+        raw_start_sec=raw_s,
+        raw_end_sec=raw_e,
+    )
+
+
+def apply_reaction_preroll(
+    segments: Sequence[RoughCutCandidateSegment | Sequence[Any]],
+    reaction_silence_threshold_sec: float = DEFAULT_REACTION_SILENCE_THRESHOLD_SEC,
+    reaction_preroll_sec: float = DEFAULT_REACTION_PREROLL_SEC,
+    min_bound_sec: float = 0.0,
+    max_bound_sec: float | None = None,
+) -> ReactionPrerollResult:
+    """Extend speech segments preceded by >= `reaction_silence_threshold_sec` of unkept silence
+    backward by `reaction_preroll_sec` (rescuing silent focus/aiming/bomb-dive moments).
+
+    Guarantees:
+    - Record-start guard: never triggers on the first speech segment when `prev_kept_end is None`.
+    - Bounds & overlap safety: `new_start = max(0.0, min_bound_sec, prev_kept_end, raw_speech_start - reaction_preroll_sec)`.
+    - Action priority: if a prior game-action block ended < threshold before speech, gap < threshold so no redundant extension occurs.
+    - Strictly valid intervals (`lo <= start < end <= hi`), isolated to local clip bounds.
+    """
+    lo_bound = max(0.0, float(min_bound_sec))
+    hi_bound = float(max_bound_sec) if max_bound_sec is not None else None
+    thresh = max(0.0, float(reaction_silence_threshold_sec))
+    preroll = max(0.0, float(reaction_preroll_sec))
+
+    normalized: list[RoughCutCandidateSegment] = []
+    for raw_item in segments:
+        seg = _coerce_candidate_segment(raw_item)
+        s_val = max(lo_bound, float(seg.start_sec))
+        e_val = min(hi_bound, float(seg.end_sec)) if hi_bound is not None else float(seg.end_sec)
+        if e_val <= s_val:
+            continue
+        rs_val = max(lo_bound, seg.eff_raw_start)
+        re_val = max(rs_val, seg.eff_raw_end)
+        if hi_bound is not None:
+            rs_val = min(hi_bound, rs_val)
+            re_val = min(hi_bound, max(rs_val, re_val))
+        normalized.append(
+            RoughCutCandidateSegment(
+                start_sec=s_val,
+                end_sec=e_val,
+                kind=seg.kind,
+                raw_start_sec=rs_val,
+                raw_end_sec=re_val,
+            )
+        )
+
+    if not normalized:
+        return ReactionPrerollResult(
+            intervals=[],
+            triggered_count=0,
+            rescued_sec=0.0,
+            trigger_speech_starts=[],
+        )
+
+    normalized.sort(
+        key=lambda s: (
+            s.eff_raw_start if s.kind == "speech" else s.start_sec,
+            s.start_sec,
+            s.end_sec,
+        )
+    )
+
+    out_intervals: list[tuple[float, float]] = []
+    triggered_count = 0
+    rescued_sec = 0.0
+    trigger_starts: list[float] = []
+
+    prev_kept_end: float | None = None
+    prev_silence_ref_end: float | None = None
+
+    for seg in normalized:
+        final_s = seg.start_sec
+        final_e = seg.end_sec
+
+        if (
+            seg.kind == "speech"
+            and preroll > 0.0
+            and prev_kept_end is not None
+            and prev_silence_ref_end is not None
+        ):
+            raw_speech_start = seg.eff_raw_start
+            silence_gap = raw_speech_start - prev_silence_ref_end
+            if silence_gap >= thresh - 1e-9:
+                new_start = max(
+                    0.0,
+                    lo_bound,
+                    prev_kept_end,
+                    raw_speech_start - preroll,
+                )
+                if new_start < final_s - 1e-6 and new_start < final_e:
+                    rescued_sec += final_s - new_start
+                    final_s = new_start
+                    triggered_count += 1
+                    trigger_starts.append(round(raw_speech_start, 3))
+
+        prev_kept_end = final_e if prev_kept_end is None else max(prev_kept_end, final_e)
+        ref_end = seg.eff_raw_end if seg.kind == "speech" else final_e
+        prev_silence_ref_end = (
+            ref_end if prev_silence_ref_end is None else max(prev_silence_ref_end, ref_end)
+        )
+        out_intervals.append((round(final_s, 4), round(final_e, 4)))
+
+    return ReactionPrerollResult(
+        intervals=out_intervals,
+        triggered_count=triggered_count,
+        rescued_sec=round(rescued_sec, 3),
+        trigger_speech_starts=trigger_starts,
+    )
 
 
 def _mm_ss(seconds: float) -> str:
@@ -242,12 +434,14 @@ def analyze_video_for_rough_cut(
         game_override=game_track,
         secondary_speech_override=secondary_speech_track,
     )
-    mic_no = int(track_info["mikrofon_kanal_no"])
-    game_no = int(track_info["oyun_kanal_no"])
+    has_audio_streams = bool(probe.get("ses_akislari"))
+    track_info["audio_present"] = has_audio_streams
+    mic_no = int(track_info["mikrofon_kanal_no"]) if has_audio_streams else 0
+    game_no = int(track_info["oyun_kanal_no"]) if has_audio_streams else 0
     mic_idx = int(track_info["mikrofon_indeks"])
     game_idx = int(track_info["oyun_indeks"])
-    sec_idx = track_info.get("ikincil_konusma_indeks")
-    sec_no = track_info.get("ikincil_konusma_kanal_no")
+    sec_idx = track_info.get("ikincil_konusma_indeks") if has_audio_streams else None
+    sec_no = track_info.get("ikincil_konusma_kanal_no") if has_audio_streams else None
 
     cache_path = build_analysis_cache_path(
         resolved_video,
@@ -263,13 +457,44 @@ def analyze_video_for_rough_cut(
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             cached_lang = str((cached.get("transkript") or {}).get("dil") or "")
-            if _cache_language_matches(language, cached_lang):
+            if not has_audio_streams or _cache_language_matches(language, cached_lang):
                 cached["video_yolu"] = str(resolved_video)
                 if progress_callback is not None:
                     progress_callback(0.80, "cache_hit")
                 return cache_path, cached
         except Exception:
             pass
+
+    if not has_audio_streams:
+        # Video-only B-Roll (drone, timelapse, silent camera): skip FFmpeg audio extraction & Whisper cleanly
+        if progress_callback is not None:
+            progress_callback(0.80, "analyzing_peaks")
+        empty_silences = {"aktif_konusma_araliklari": [], "sessiz_araliklar": []}
+        video_only_data: dict[str, Any] = {
+            "video_adi": resolved_video.name,
+            "video_yolu": str(resolved_video),
+            "olusturulma_zamani": datetime.now(timezone.utc).isoformat(),
+            "video_bilgisi": probe["video"],
+            "ses_kanallari": track_info,
+            "transkript": {
+                "model": model_name,
+                "cihaz": device,
+                "dil": language,
+                "dil_olasiligi": 0.0,
+                "segmentler": [],
+                "kelimeler": [],
+            },
+            "sessizlikler": empty_silences,
+            "mic_sessizlikler": empty_silences,
+            "ikincil_sessizlikler": None,
+            "oyun_enerji": {"yuzdelikler": {}, "saniye_bazli": []},
+        }
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(video_only_data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return cache_path, video_only_data
 
     if progress_callback is not None:
         progress_callback(0.08, "extracting_audio")
@@ -548,6 +773,10 @@ def build_rough_cut_plan(
     control_max_duration = float(
         overrides.get("control_max_duration", base_prof.control_max_duration)
     )
+    reaction_silence_threshold_sec, reaction_preroll_sec = resolve_profile_reaction_params(
+        profile_key=profile_key if profile_key in CUT_PROFILES else "relaxed",
+        custom_params=overrides,
+    )
 
     active_drops = drop_zones or []
     duration_sec = float(analysis_data["video_bilgisi"]["sure_sn"])
@@ -571,6 +800,9 @@ def build_rough_cut_plan(
 
     clips: list[dict[str, Any]] = []
     focus_moments: list[float] = []
+    reaction_moments: list[float] = []
+    total_reaction_triggers = 0
+    total_reaction_rescued_sec = 0.0
 
     def _has_nearby_game_peak(ts: float, radius: float = 4.0) -> bool:
         lo = int(ts - radius)
@@ -584,10 +816,10 @@ def build_rough_cut_plan(
         group: list[dict[str, Any]],
         z_start: float,
         z_end: float,
-        target: list[tuple[float, float]],
+        target: list[RoughCutCandidateSegment],
     ) -> None:
-        g_start = group[0]["baslangic"]
-        g_end = group[-1]["bitis"]
+        g_start = float(group[0]["baslangic"])
+        g_end = float(group[-1]["bitis"])
         if (
             len(group) == 1
             and (g_end - g_start) < 0.25
@@ -600,14 +832,23 @@ def build_rough_cut_plan(
         else:
             sel_start = max(z_start, g_start - pad_start)
         sel_end = min(z_end, g_end + pad_end)
-        target.append((sel_start, sel_end))
+        if sel_end > sel_start:
+            target.append(
+                RoughCutCandidateSegment(
+                    start_sec=sel_start,
+                    end_sec=sel_end,
+                    kind="speech",
+                    raw_start_sec=g_start,
+                    raw_end_sec=g_end,
+                )
+            )
 
     for z_start, z_end in keep_zones:
         check_cancelled("rough_cut")
         z_words = [
             w for w in clean_words if z_start <= 0.5 * (w["baslangic"] + w["bitis"]) <= z_end
         ]
-        intervals: list[tuple[float, float]] = []
+        candidate_segments: list[RoughCutCandidateSegment] = []
 
         if z_words:
             group: list[dict[str, Any]] = [z_words[0]]
@@ -615,10 +856,10 @@ def build_rough_cut_plan(
                 if (w["baslangic"] - group[-1]["bitis"]) <= max_silence:
                     group.append(w)
                 else:
-                    _append_speech_group(group, z_start, z_end, intervals)
+                    _append_speech_group(group, z_start, z_end, candidate_segments)
                     group = [w]
             if group:
-                _append_speech_group(group, z_start, z_end, intervals)
+                _append_speech_group(group, z_start, z_end, candidate_segments)
 
         # Dual-speech OR/union intervals (fallback ONLY when Whisper transcript has no words;
         # when words exist, they already come from the mic+Discord mix and raw RMS dip-noise
@@ -638,16 +879,55 @@ def build_rough_cut_plan(
                     if (ab - grp_e) <= max_silence:
                         grp_e = max(grp_e, ae)
                     else:
-                        intervals.append((max(z_start, grp_b - pad_start), min(z_end, grp_e + pad_end)))
+                        candidate_segments.append(
+                            RoughCutCandidateSegment(
+                                start_sec=max(z_start, grp_b - pad_start),
+                                end_sec=min(z_end, grp_e + pad_end),
+                                kind="speech",
+                                raw_start_sec=grp_b,
+                                raw_end_sec=grp_e,
+                            )
+                        )
                         grp_b, grp_e = ab, ae
-                intervals.append((max(z_start, grp_b - pad_start), min(z_end, grp_e + pad_end)))
+                candidate_segments.append(
+                    RoughCutCandidateSegment(
+                        start_sec=max(z_start, grp_b - pad_start),
+                        end_sec=min(z_end, grp_e + pad_end),
+                        kind="speech",
+                        raw_start_sec=grp_b,
+                        raw_end_sec=grp_e,
+                    )
+                )
 
         for sec in sorted(peak_sec_set):
             if z_start <= sec < z_end:
-                intervals.append(
-                    (max(z_start, float(sec) - action_pre), min(z_end, float(sec) + action_post))
-                )
+                act_s = max(z_start, float(sec) - action_pre)
+                act_e = min(z_end, float(sec) + action_post)
+                if act_e > act_s:
+                    candidate_segments.append(
+                        RoughCutCandidateSegment(
+                            start_sec=act_s,
+                            end_sec=act_e,
+                            kind="action",
+                            raw_start_sec=act_s,
+                            raw_end_sec=act_e,
+                        )
+                    )
 
+        if not candidate_segments:
+            continue
+
+        preroll_res = apply_reaction_preroll(
+            candidate_segments,
+            reaction_silence_threshold_sec=reaction_silence_threshold_sec,
+            reaction_preroll_sec=reaction_preroll_sec,
+            min_bound_sec=z_start,
+            max_bound_sec=z_end,
+        )
+        total_reaction_triggers += preroll_res.triggered_count
+        total_reaction_rescued_sec += preroll_res.rescued_sec
+        reaction_moments.extend(preroll_res.trigger_speech_starts)
+        intervals = list(preroll_res.intervals)
         if not intervals:
             continue
 
@@ -664,6 +944,7 @@ def build_rough_cut_plan(
             c_words = [w for w in z_words if b <= 0.5 * (w["baslangic"] + w["bitis"]) <= e]
             c_peaks = [s for s in range(int(b), int(e) + 1) if s in peak_sec_set and b <= s <= e]
             c_focus = [t for t in focus_moments if b <= t <= e]
+            c_reaction = [t for t in reaction_moments if b <= t <= e]
             dur = e - b
             # Drop 0-word mic RMS noise (breaths, cup noise, keyboard clicks) when transcript exists
             if has_transcript_words and len(c_words) == 0 and len(c_peaks) == 0:
@@ -678,11 +959,12 @@ def build_rough_cut_plan(
             )
             preview = _text_preview(c_words, limit=90)
             focus_note = f" [-{focus_back:.0f}s]" if c_focus else ""
+            reaction_note = f" [Reaction -{reaction_preroll_sec:.1f}s]" if c_reaction else ""
 
             if len(c_peaks) >= 1:
                 label = "Aksiyon"
                 if preview:
-                    reason = f"Action peak ({len(c_peaks)}s){focus_note} + speech: \"{preview}\""
+                    reason = f"Action peak ({len(c_peaks)}s){focus_note}{reaction_note} + speech: \"{preview}\""
                 else:
                     reason = f"Audio action peak ({len(c_peaks)}s, -{action_pre:.1f}s / +{action_post:.1f}s)"
             elif c_focus:
@@ -696,7 +978,12 @@ def build_rough_cut_plan(
                     reason = f"Long continuous segment ({dur:.1f}s > {control_max_duration:.0f}s): \"{preview}\""
             else:
                 label = "Anlatim"
-                reason = f"Dialogue: \"{preview}\"" if preview else "Speech activity (Mic / Discord)"
+                if c_reaction and preview:
+                    reason = f"Reaction pre-roll (-{reaction_preroll_sec:.1f}s) + dialogue: \"{preview}\""
+                elif preview:
+                    reason = f"Dialogue: \"{preview}\""
+                else:
+                    reason = "Speech activity (Mic / Discord)"
 
             clips.append(
                 {
@@ -712,6 +999,7 @@ def build_rough_cut_plan(
                     "ort_olasilik": avg_prob,
                     "aksiyon_pik_sayisi": len(c_peaks),
                     "odaklanma_korumasi": len(c_focus),
+                    "tepki_on_payi": len(c_reaction),
                 }
             )
 
@@ -767,6 +1055,8 @@ def build_rough_cut_plan(
             "aksiyon_son_pay_sn": action_post,
             "birlestirme_boslugu_sn": merge_gap,
             "odaklanma_geri_cekme_sn": focus_back,
+            "tepki_sessizlik_esigi_sn": reaction_silence_threshold_sec,
+            "tepki_on_payi_sn": reaction_preroll_sec,
             "kontrol_max_sure_sn": control_max_duration,
         },
         "ozet": {
@@ -778,10 +1068,22 @@ def build_rough_cut_plan(
             "atilan_toplam_dk": round(removed_total / 60.0, 2),
             "kazanc_yuzde": round((removed_total / duration_sec) * 100.0, 1) if duration_sec > 0 else 0.0,
             "klip_sayisi": len(clips),
+            "tepki_on_payi_tetikleme": total_reaction_triggers,
+            "tepki_on_payi_kurtarilan_sn": round(total_reaction_rescued_sec, 2),
             "etiket_dagilimi": label_distribution,
         },
         "klipler": clips,
     }
+
+    diag_msg = (
+        f"rough_cut_reaction_preroll video={analysis_data.get('video_adi', '')} "
+        f"profile={profile_key} triggered={total_reaction_triggers} "
+        f"rescued_sec={total_reaction_rescued_sec:.2f} "
+        f"threshold_sec={reaction_silence_threshold_sec:.1f} "
+        f"preroll_sec={reaction_preroll_sec:.2f}"
+    )
+    logger.info(diag_msg)
+    append_diag_log(diag_msg)
 
     output_plan_path.parent.mkdir(parents=True, exist_ok=True)
     output_plan_path.write_text(

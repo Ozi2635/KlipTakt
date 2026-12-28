@@ -18,8 +18,9 @@ Supports three framing modes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
+import math
 from pathlib import Path
 import subprocess
 import threading
@@ -47,6 +48,29 @@ class FacecamLayout:
     corner: str  # "bottom_left" | "bottom_right" | "top_left" | "top_right"
     main_crop_x: float  # Normalized center for top main screen (shifted away from facecam)
     coverage_ratio: float
+
+
+@dataclass(frozen=True)
+class CornerAnchor:
+    """Clip-wide locked corner facecam anchor with static median bounding box."""
+
+    corner: str  # "bottom_left" | "bottom_right" | "top_left" | "top_right"
+    face_box_norm: tuple[float, float, float, float]  # median (xn, yn, wn, hn)
+    cam_box: tuple[int, int, int, int]  # static even-px source crop box
+    main_crop_x: float
+    confirmed_duration_sec: float
+
+
+@dataclass(frozen=True)
+class FrameFaceObservation:
+    """Per-frame Pass-1 observation for deterministic two-pass hybrid layout decisions."""
+
+    frame_idx: int
+    time_sec: float
+    is_scene_cut: bool = False
+    studio_face: tuple[float, float, float] | None = None  # (cx, cy, hn)
+    corner_boxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
+    corner_roi_motion: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -636,16 +660,16 @@ def compute_reframe_shots(
 
 
 def _classify_corner(cx: float, cy: float, wn: float, hn: float) -> str | None:
-    """Return corner name if face is small/medium and inside one of the 4 corner zones."""
-    if wn > 0.28 or hn > 0.24:
+    """Return corner name if face is small/medium and inside one of the 4 corner/edge facecam zones."""
+    if wn > 0.30 or hn > 0.26:
         return None
-    if cx < 0.35 and cy < 0.42:
+    if cx < 0.36 and cy < 0.45:
         return "top_left"
-    if cx > 0.65 and cy < 0.42:
+    if cx > 0.64 and cy < 0.45:
         return "top_right"
-    if cx < 0.35 and cy > 0.55:
+    if cx < 0.36 and cy > 0.52:
         return "bottom_left"
-    if cx > 0.65 and cy > 0.55:
+    if cx > 0.64 and cy > 0.52:
         return "bottom_right"
     return None
 
@@ -969,212 +993,461 @@ def compute_content_roi(
     return x_src, y_top, crop_w, crop_h
 
 
-def analyze_frames_for_hybrid_split(
+def _measure_fixed_roi_motion(
+    frame_a: np.ndarray,
+    frame_b: np.ndarray,
+    box: tuple[int, int, int, int],
+) -> float:
+    """Compute mean absolute grayscale pixel diff inside the exact same (x, y, bw, bh) ROI
+    across two adjacent frames of the same scene. Immune to 1-2px face detector bbox wobble
+    so static photos and YouTube thumbnails consistently measure ~0.0 motion.
+    """
+    if frame_a.shape != frame_b.shape:
+        return 0.0
+    x, y, bw, bh = box
+    fh, fw, _ = frame_a.shape
+    x0 = max(0, min(fw - 1, int(x)))
+    y0 = max(0, min(fh - 1, int(y)))
+    x1 = max(x0 + 1, min(fw, int(x + bw)))
+    y1 = max(y0 + 1, min(fh, int(y + bh)))
+    ca = frame_a[y0:y1, x0:x1].astype(np.float32)
+    cb = frame_b[y0:y1, x0:x1].astype(np.float32)
+    if ca.size == 0:
+        return 0.0
+    ga = 0.299 * ca[:, :, 0] + 0.587 * ca[:, :, 1] + 0.114 * ca[:, :, 2]
+    gb = 0.299 * cb[:, :, 0] + 0.587 * cb[:, :, 1] + 0.114 * cb[:, :, 2]
+    return float(np.mean(np.abs(ga - gb)))
+
+
+def _robust_active_motion(motions: list[float]) -> float:
+    """Summarize within-scene ROI motion energy so:
+    - Static photos / thumbnails (all ~0, or a single 1-frame glitch) stay below threshold.
+    - A live streamer who talks for part of a scene and listens quietly for the rest stays recognized.
+    """
+    if not motions:
+        return 0.0
+    if len(motions) <= 3:
+        return float(np.mean(motions))
+    ordered = sorted((float(m) for m in motions), reverse=True)
+    top_k = max(2, int(math.ceil(len(ordered) * 0.35)))
+    return float(np.mean(ordered[:top_k]))
+
+
+def scan_hybrid_observations(
     frames_rgb: list[np.ndarray],
+    sample_fps: float,
+    face_detector: Callable[[np.ndarray], list[tuple[int, int, int, int]]],
+) -> list[FrameFaceObservation]:
+    """Pass 1: Scan frames from t=0.0 to end, marking hard scene cuts and collecting
+    studio speaker candidates, corner facecam candidates, and same-scene ROI motion energy.
+    """
+    n_frames = len(frames_rgb)
+    if n_frames == 0:
+        return []
+
+    eff_fps = max(0.5, float(sample_fps))
+    is_cut = [False] * n_frames
+    for i in range(1, n_frames):
+        if _is_scene_cut(frames_rgb[i - 1], frames_rgb[i]):
+            is_cut[i] = True
+
+    observations: list[FrameFaceObservation] = []
+    for i, fr in enumerate(frames_rgb):
+        check_cancelled("smart_reframe")
+        fh, fw, _ = fr.shape
+        boxes = face_detector(fr)
+
+        best_studio: tuple[float, float, float] | None = None
+        corner_boxes: dict[str, tuple[float, float, float, float]] = {}
+        corner_motion: dict[str, float] = {}
+
+        # Pick adjacent same-scene reference frame for fixed-coordinate ROI motion
+        ref_frame: np.ndarray | None = None
+        if i > 0 and not is_cut[i]:
+            ref_frame = frames_rgb[i - 1]
+        elif (i + 1) < n_frames and not is_cut[i + 1]:
+            ref_frame = frames_rgb[i + 1]
+
+        for box in boxes:
+            x, y, bw, bh = box
+            xn = x / float(max(1, fw))
+            yn = y / float(max(1, fh))
+            wn = bw / float(max(1, fw))
+            hn = bh / float(max(1, fh))
+            cx = xn + wn / 2.0
+            cy = yn + hn / 2.0
+
+            if hn >= 0.22 and 0.25 <= cx <= 0.75:
+                if best_studio is None or hn > best_studio[2]:
+                    best_studio = (cx, cy, hn)
+
+            corner = _classify_corner(cx, cy, wn, hn)
+            if corner is not None and corner not in corner_boxes:
+                corner_boxes[corner] = (xn, yn, wn, hn)
+                if ref_frame is not None:
+                    corner_motion[corner] = _measure_fixed_roi_motion(fr, ref_frame, box)
+
+        observations.append(
+            FrameFaceObservation(
+                frame_idx=i,
+                time_sec=round(i / eff_fps, 4),
+                is_scene_cut=is_cut[i],
+                studio_face=best_studio,
+                corner_boxes=corner_boxes,
+                corner_roi_motion=corner_motion,
+            )
+        )
+    return observations
+
+
+def _partition_observation_scenes(
+    observations: list[FrameFaceObservation],
+) -> list[tuple[int, int]]:
+    """Split observation indices into [start_idx, end_idx) intervals at hard scene cuts."""
+    if not observations:
+        return []
+    ranges: list[tuple[int, int]] = []
+    seg_start = 0
+    for i in range(1, len(observations)):
+        if observations[i].is_scene_cut:
+            ranges.append((seg_start, i))
+            seg_start = i
+    ranges.append((seg_start, len(observations)))
+    return ranges
+
+
+def resolve_corner_anchor(
+    observations: list[FrameFaceObservation],
     src_width: int,
     src_height: int,
-    clip_duration: float,
     sample_fps: float = 3.0,
     min_corner_consistency: float = 0.45,
     min_facecam_motion: float = 1.2,
-    face_detector: Callable[[np.ndarray], list[tuple[int, int, int, int]]] | None = None,
-) -> list[ReframeShot]:
-    """Segment a clip by hard scene cuts and classify each scene into:
-    - Type A (studio_full):   Large centered speaker (face_h >= 0.22 * H, 0.25 <= cx <= 0.75)
-    - Type B (split_facecam): Small/medium LIVE corner face (face_h < 0.24 * H, >= 45%
-                              consistency, motion >= min_facecam_motion, corner-consistent
-                              with clip-wide dominant facecam) + Content-ROI auto-zoom
-    - Type C (screen_fit):    Faceless screen / B-roll / static poster faces -> full-width 16:9
-                              frame (0, 0, src_w, src_h) over darkened center-70% ambient background
+) -> CornerAnchor | None:
+    """Discover and lock the clip-wide dominant live CornerAnchor (if any).
+    Rejects static B-roll / thumbnail faces (motion < min_facecam_motion) and drifting B-roll faces.
     """
-    dur = round(max(0.1, float(clip_duration)), 3)
-    full_box = (0, 0, max(2, int(src_width) & ~1), max(2, int(src_height) & ~1))
-    if not frames_rgb or src_width <= src_height:
-        return [ReframeShot(0.0, dur, 0.5, "studio_full")]
+    if not observations or src_width <= src_height:
+        return None
 
-    detector = face_detector if face_detector is not None else _build_default_face_detector()
-    if detector is None:
-        return [ReframeShot(0.0, dur, 0.5, "screen_fit", content_box=full_box)]
+    eff_fps = max(0.5, float(sample_fps))
+    dt = 1.0 / eff_fps
+    eff_consistency = min(float(min_corner_consistency), 0.35)
+    min_abs_hits = max(2, int(round(eff_fps * 0.9)))
+    scene_ranges = _partition_observation_scenes(observations)
 
-    # 1. Partition frames into scene segments
-    raw_ranges: list[tuple[int, int]] = []
-    seg_start_idx = 0
-    for i in range(1, len(frames_rgb)):
-        if _is_scene_cut(frames_rgb[i - 1], frames_rgb[i]):
-            raw_ranges.append((seg_start_idx, i))
-            seg_start_idx = i
-    raw_ranges.append((seg_start_idx, len(frames_rgb)))
-
-    # Merge tiny flicker segments (< 0.5s) into neighbor
-    min_frames = max(1, int(round(sample_fps * 0.5)))
-    ranges: list[tuple[int, int]] = []
-    for s_i, e_i in raw_ranges:
-        if ranges and (e_i - s_i) < min_frames:
-            ps, _ = ranges[-1]
-            ranges[-1] = (ps, e_i)
-        else:
-            ranges.append((s_i, e_i))
-
-    min_cx, max_cx = _crop_center_bounds(src_width, src_height)
-
-    # 2. Pass 1: evaluate face detections and liveness motion per segment
-    seg_infos: list[dict] = []
-    corner_live_duration: dict[str, float] = {
+    verified_boxes: dict[str, list[tuple[float, float, float, float]]] = {
+        "top_left": [],
+        "top_right": [],
+        "bottom_left": [],
+        "bottom_right": [],
+    }
+    verified_dur: dict[str, float] = {
         "top_left": 0.0,
         "top_right": 0.0,
         "bottom_left": 0.0,
         "bottom_right": 0.0,
     }
 
-    eff_consistency = min(float(min_corner_consistency), 0.40)
+    for s_i, e_i in scene_ranges:
+        seg_len = max(1, e_i - s_i)
+        for corner in verified_boxes:
+            hits = [
+                observations[k].corner_boxes[corner]
+                for k in range(s_i, e_i)
+                if corner in observations[k].corner_boxes
+            ]
+            if len(hits) < 2:
+                continue
 
-    for s_i, e_i in ranges:
-        check_cancelled("smart_reframe")
-        seg_frames = frames_rgb[s_i:e_i]
-        t0 = round(s_i / float(sample_fps), 3)
-        t1 = round(dur if e_i >= len(frames_rgb) else (e_i / float(sample_fps)), 3)
+            cov = len(hits) / float(seg_len)
+            if cov < eff_consistency and len(hits) < min_abs_hits:
+                continue
+
+            # Spatial stability check: fixed webcam overlays stay near a consistent corner spot
+            arr = np.array(hits, dtype=np.float32)
+            cxs = arr[:, 0] + arr[:, 2] * 0.5
+            cys = arr[:, 1] + arr[:, 3] * 0.5
+            med_cx = float(np.median(cxs))
+            med_cy = float(np.median(cys))
+            mad_dist = float(np.median(np.hypot(cxs - med_cx, cys - med_cy)))
+            if mad_dist > 0.085:
+                continue
+
+            motions = [
+                observations[k].corner_roi_motion[corner]
+                for k in range(s_i, e_i)
+                if corner in observations[k].corner_roi_motion
+            ]
+            active_motion = _robust_active_motion(motions)
+            if float(min_facecam_motion) > 0.0 and active_motion < float(min_facecam_motion):
+                continue
+
+            inliers = [
+                h
+                for h in hits
+                if math.hypot((h[0] + h[2] * 0.5) - med_cx, (h[1] + h[3] * 0.5) - med_cy) <= 0.12
+            ]
+            if len(inliers) >= 2:
+                verified_boxes[corner].extend(inliers)
+                verified_dur[corner] += seg_len * dt
+
+    best_corner = max(
+        verified_dur.keys(),
+        key=lambda c: (verified_dur[c], len(verified_boxes[c])),
+    )
+    if verified_dur[best_corner] <= 0.0 or not verified_boxes[best_corner]:
+        return None
+
+    med_x, med_y, med_w, med_h = (
+        float(v) for v in np.median(np.array(verified_boxes[best_corner], dtype=np.float32), axis=0)
+    )
+    cam_box = _build_cam_box(
+        med_x, med_y, med_w, med_h, src_width, src_height, target_aspect=1.25
+    )
+    min_cx, max_cx = _crop_center_bounds(src_width, src_height)
+    main_cx = round(
+        _clamp_cx(0.56 if best_corner.endswith("_left") else 0.44, min_cx, max_cx),
+        4,
+    )
+    return CornerAnchor(
+        corner=best_corner,
+        face_box_norm=(med_x, med_y, med_w, med_h),
+        cam_box=cam_box,
+        main_crop_x=main_cx,
+        confirmed_duration_sec=round(verified_dur[best_corner], 3),
+    )
+
+
+def _matches_corner_anchor(
+    box_norm: tuple[float, float, float, float],
+    anchor: CornerAnchor,
+) -> bool:
+    """Verify a detected corner box belongs to the locked CornerAnchor (not an unrelated thumbnail)."""
+    xn, yn, wn, hn = box_norm
+    ax, ay, aw, ah = anchor.face_box_norm
+    cx, cy = xn + wn * 0.5, yn + hn * 0.5
+    acx, acy = ax + aw * 0.5, ay + ah * 0.5
+    return abs(cx - acx) <= 0.12 and abs(cy - acy) <= 0.14
+
+
+def build_hybrid_split_timeline(
+    observations: list[FrameFaceObservation],
+    src_width: int,
+    src_height: int,
+    clip_duration: float,
+    sample_fps: float = 3.0,
+    anchor: CornerAnchor | None = None,
+    min_facecam_motion: float = 1.2,
+    hysteresis_sec: float = 4.5,
+    lookahead_start_sec: float = 3.0,
+    min_segment_sec: float = 1.35,
+    frames_rgb: list[np.ndarray] | None = None,
+) -> list[ReframeShot]:
+    """Pass 2: Pure two-pass look-ahead mode classifier with:
+    1. Corner Anchor lock & hysteresis hold (3.5-5.0s dropout survival when streamer turns head).
+    2. Post-cut static B-roll / thumbnail rejection (zero/low motion or non-anchor faces rejected).
+    3. Scene-cut-aligned look-ahead (back-fills t=0.0 and post-cut delayed face detections to exact
+       first frame of the scene so 1-2s letterbox flashes never occur).
+    4. Intra-scene and flash-sandwich flicker suppression (< min_segment_sec).
+    """
+    dur = round(max(0.1, float(clip_duration)), 3)
+    full_box = (0, 0, max(2, int(src_width) & ~1), max(2, int(src_height) & ~1))
+    if not observations or src_width <= src_height:
+        return [ReframeShot(0.0, dur, 0.5, "studio_full")]
+
+    eff_fps = max(0.5, float(sample_fps))
+    dt = 1.0 / eff_fps
+    n_obs = len(observations)
+    min_cx, max_cx = _crop_center_bounds(src_width, src_height)
+    scene_ranges = _partition_observation_scenes(observations)
+
+    # Frame-level mode & metadata buffers across [0..n_obs)
+    frame_modes: list[str] = ["screen_fit"] * n_obs
+
+    for s_i, e_i in scene_ranges:
+        seg_len = e_i - s_i
+        if seg_len <= 0:
+            continue
+
+        # Scene-level liveness gate for CornerAnchor after a hard scene cut:
+        # Reject static screenshot / thumbnail faces that happen to overlap the anchor corner.
+        anchor_valid_in_scene = False
+        if anchor is not None:
+            anchor_idxs = [
+                k
+                for k in range(s_i, e_i)
+                if anchor.corner in observations[k].corner_boxes
+                and _matches_corner_anchor(observations[k].corner_boxes[anchor.corner], anchor)
+            ]
+            if len(anchor_idxs) >= 2 or (seg_len == 1 and len(anchor_idxs) == 1):
+                motions = [
+                    observations[k].corner_roi_motion[anchor.corner]
+                    for k in anchor_idxs
+                    if anchor.corner in observations[k].corner_roi_motion
+                ]
+                active_motion = _robust_active_motion(motions)
+                if float(min_facecam_motion) <= 0.0 or active_motion >= (float(min_facecam_motion) * 0.65):
+                    anchor_valid_in_scene = True
+
+        # Per-frame raw evidence inside this scene: "split_facecam" | "studio_full" | None
+        raw_ev: list[str | None] = [None] * seg_len
+        studio_hits_count = sum(
+            1 for k in range(s_i, e_i) if observations[k].studio_face is not None
+        )
+        studio_scene_ok = studio_hits_count >= 2 or (
+            seg_len <= 2 and studio_hits_count >= 1
+        )
+
+        for local_i, k in enumerate(range(s_i, e_i)):
+            obs = observations[k]
+            has_anchor = (
+                anchor_valid_in_scene
+                and anchor is not None
+                and anchor.corner in obs.corner_boxes
+                and _matches_corner_anchor(obs.corner_boxes[anchor.corner], anchor)
+            )
+            has_studio = studio_scene_ok and (obs.studio_face is not None)
+            if has_anchor and not has_studio:
+                raw_ev[local_i] = "split_facecam"
+            elif has_studio and not has_anchor:
+                raw_ev[local_i] = "studio_full"
+            elif has_anchor and has_studio:
+                # Large centered speaker takes priority only if studio dominates the scene
+                raw_ev[local_i] = (
+                    "studio_full"
+                    if studio_hits_count > len(
+                        [1 for x in range(s_i, e_i) if anchor.corner in observations[x].corner_boxes]
+                    )
+                    else "split_facecam"
+                )
+
+        # Look-ahead start alignment: if first face evidence appears within lookahead_start_sec
+        # after t=0.0 or after a hard scene cut (with no competing evidence before it),
+        # snap the mode cleanly to the very first frame of the scene (local_i = 0).
+        first_ev_idx = next((idx for idx, ev in enumerate(raw_ev) if ev is not None), None)
+        scene_modes: list[str] = ["screen_fit"] * seg_len
+
+        if first_ev_idx is not None:
+            first_mode = raw_ev[first_ev_idx]
+            assert first_mode is not None
+            lead_gap_sec = first_ev_idx * dt
+            # Also align to scene start if the entire scene has only one active mode and >= 35% coverage
+            active_same = sum(1 for ev in raw_ev if ev == first_mode)
+            has_other_mode = any(ev is not None and ev != first_mode for ev in raw_ev)
+            if lead_gap_sec <= float(lookahead_start_sec) or (
+                not has_other_mode and (active_same / float(seg_len)) >= 0.35
+            ):
+                start_fill = 0
+            else:
+                start_fill = first_ev_idx
+
+            active_mode: str | None = None
+            last_confirmed_t = -1e9
+
+            for local_i in range(seg_len):
+                t_rel = local_i * dt
+                ev = raw_ev[local_i]
+                if local_i < start_fill:
+                    scene_modes[local_i] = "screen_fit"
+                    continue
+                if local_i == start_fill and ev is None:
+                    active_mode = first_mode
+                    # Anchor confirmation time to first real detection so lead backfill doesn't eat hysteresis
+                    last_confirmed_t = first_ev_idx * dt
+                    scene_modes[local_i] = active_mode
+                    continue
+
+                if ev is not None:
+                    active_mode = ev
+                    last_confirmed_t = t_rel
+                    scene_modes[local_i] = active_mode
+                elif active_mode is not None:
+                    # Hysteresis hold + same-scene bridge look-ahead
+                    elapsed_miss = t_rel - last_confirmed_t
+                    next_same = next(
+                        (
+                            j
+                            for j in range(local_i + 1, seg_len)
+                            if raw_ev[j] == active_mode
+                        ),
+                        None,
+                    )
+                    bridge_ok = (
+                        next_same is not None
+                        and ((next_same * dt) - last_confirmed_t) <= max(float(hysteresis_sec), 5.0)
+                    )
+                    if elapsed_miss <= float(hysteresis_sec) or bridge_ok:
+                        scene_modes[local_i] = active_mode
+                    else:
+                        active_mode = None
+                        scene_modes[local_i] = "screen_fit"
+                else:
+                    scene_modes[local_i] = "screen_fit"
+
+            # Intra-scene flicker suppression: merge sub-runs shorter than min_segment_sec
+            min_run_frames = max(2, int(round(float(min_segment_sec) * eff_fps)))
+            scene_modes = _suppress_intra_scene_flicker(scene_modes, min_run_frames)
+
+        for local_i, k in enumerate(range(s_i, e_i)):
+            frame_modes[k] = scene_modes[local_i]
+
+    # Cross-cut transient flash / fade-in suppression:
+    # 1) Leading < 1.0s screen_fit fade-in at t=0.0 before a solid (>= 2.0s) face shot
+    # 2) < 1.2s screen_fit flash sandwiched between two identical active face modes
+    frame_modes = _suppress_cross_cut_flash_flicker(frame_modes, eff_fps)
+
+    # Convert frame_modes + hard scene boundaries into contiguous ReframeShot segments
+    runs: list[tuple[int, int, str]] = []
+    run_s = 0
+    for i in range(1, n_obs):
+        mode_changed = frame_modes[i] != frame_modes[run_s]
+        # Keep hard scene cut boundary for studio_full (in case speaker shifted x) or split_facecam ROI
+        cut_boundary = observations[i].is_scene_cut and frame_modes[i] in ("studio_full", "split_facecam")
+        if mode_changed or cut_boundary:
+            runs.append((run_s, i, frame_modes[run_s]))
+            run_s = i
+    runs.append((run_s, n_obs, frame_modes[run_s]))
+
+    shots: list[ReframeShot] = []
+    for r_s, r_e, mode in runs:
+        t0 = 0.0 if r_s == 0 else round(r_s / eff_fps, 3)
+        t1 = dur if r_e >= n_obs else round(min(dur, r_e / eff_fps), 3)
         if t1 <= t0:
             continue
 
-        # Exclude first 0.25s and last 0.25s transition frames (wipe/fade) from stats
-        trim_n = max(1, int(round(sample_fps * 0.25)))
-        if len(seg_frames) > (2 * trim_n + 2):
-            inner_frames = seg_frames[trim_n : len(seg_frames) - trim_n]
-        else:
-            inner_frames = seg_frames
-
-        corner_hits: dict[str, list[tuple[float, float, float, float]]] = {
-            "top_left": [],
-            "top_right": [],
-            "bottom_left": [],
-            "bottom_right": [],
-        }
-        corner_patches: dict[str, list[np.ndarray]] = {
-            "top_left": [],
-            "top_right": [],
-            "bottom_left": [],
-            "bottom_right": [],
-        }
-        corner_motion: dict[str, list[float]] = {
-            "top_left": [],
-            "top_right": [],
-            "bottom_left": [],
-            "bottom_right": [],
-        }
-        studio_hits: list[tuple[float, float, float]] = []  # (cx, cy, hn)
-
-        for fr in inner_frames:
-            fh, fw, _ = fr.shape
-            boxes = detector(fr)
-            seen_corners: set[str] = set()
-            for box in boxes:
-                x, y, bw, bh = box
-                xn = x / float(max(1, fw))
-                yn = y / float(max(1, fh))
-                wn = bw / float(max(1, fw))
-                hn = bh / float(max(1, fh))
-                cx = xn + wn / 2.0
-                cy = yn + hn / 2.0
-                if hn >= 0.22 and 0.25 <= cx <= 0.75:
-                    studio_hits.append((cx, cy, hn))
-                corner = _classify_corner(cx, cy, wn, hn)
-                if corner is not None and corner not in seen_corners:
-                    corner_hits[corner].append((xn, yn, wn, hn))
-                    patch = _extract_face_patch(fr, box)
-                    if patch is not None:
-                        if corner_patches[corner]:
-                            diff = float(np.mean(np.abs(patch - corner_patches[corner][-1])))
-                            corner_motion[corner].append(diff)
-                        corner_patches[corner].append(patch)
-                    seen_corners.add(corner)
-
-        best_corner = max(corner_hits.keys(), key=lambda c: len(corner_hits[c]))
-        corner_cov = len(corner_hits[best_corner]) / float(max(1, len(inner_frames)))
-        studio_cov = len(studio_hits) / float(max(1, len(inner_frames)))
-        motions = corner_motion[best_corner]
-        mean_motion = float(np.mean(motions)) if motions else 0.0
-
-        is_live_corner = (
-            corner_cov >= eff_consistency
-            and len(corner_hits[best_corner]) >= 2
-            and mean_motion >= min_facecam_motion
-        )
-        if is_live_corner:
-            corner_live_duration[best_corner] += (t1 - t0)
-
-        seg_infos.append(
-            {
-                "t0": t0,
-                "t1": t1,
-                "seg_frames": seg_frames,
-                "inner_frames": inner_frames,
-                "best_corner": best_corner,
-                "corner_hits": corner_hits[best_corner],
-                "is_live_corner": is_live_corner,
-                "mean_motion": mean_motion,
-                "studio_hits": studio_hits,
-                "studio_cov": studio_cov,
-            }
-        )
-
-    # Determine clip-wide dominant live facecam corner (if any)
-    total_live_dur = sum(corner_live_duration.values())
-    dominant_corner: str | None = None
-    if total_live_dur > 0.0:
-        top_corner = max(corner_live_duration.keys(), key=lambda c: corner_live_duration[c])
-        top_dur = corner_live_duration[top_corner]
-        if top_dur >= 3.0 or (top_dur / total_live_dur) >= 0.40:
-            dominant_corner = top_corner
-
-    # 3. Pass 2: build ReframeShot list with corner-consistency guard and Content-ROI
-    shots: list[ReframeShot] = []
-    for info in seg_infos:
-        t0 = info["t0"]
-        t1 = info["t1"]
-        seg_dur = t1 - t0
-        seg_frames = info["seg_frames"]
-        best_corner = info["best_corner"]
-        is_live_corner = info["is_live_corner"]
-        studio_hits = info["studio_hits"]
-        studio_cov = info["studio_cov"]
-
-        # Reject brief stray moving faces in a non-dominant corner
-        if (
-            is_live_corner
-            and dominant_corner is not None
-            and best_corner != dominant_corner
-            and seg_dur <= 3.5
-        ):
-            logger.debug(
-                "Rejected stray corner face (%s, %.2fs) inconsistent with dominant corner %s.",
-                best_corner,
-                seg_dur,
-                dominant_corner,
+        if mode == "split_facecam" and anchor is not None:
+            seg_slice = frames_rgb[r_s:r_e] if frames_rgb is not None else []
+            trim_n = max(1, int(round(eff_fps * 0.25)))
+            roi_frames = (
+                seg_slice[trim_n : len(seg_slice) - trim_n]
+                if len(seg_slice) > (2 * trim_n + 2)
+                else seg_slice
             )
-            is_live_corner = False
-
-        if is_live_corner and info["corner_hits"]:
-            med_x, med_y, med_w, med_h = (
-                float(v) for v in np.median(np.array(info["corner_hits"], dtype=np.float32), axis=0)
+            content_box = compute_content_roi(
+                roi_frames, src_width, src_height, cam_box=anchor.cam_box
             )
-            cam_box = _build_cam_box(
-                med_x, med_y, med_w, med_h, src_width, src_height, target_aspect=1.25
-            )
-            main_cx = round(_clamp_cx(0.56 if best_corner.endswith("_left") else 0.44, min_cx, max_cx), 4)
-            content_box = compute_content_roi(info["inner_frames"], src_width, src_height, cam_box=cam_box)
             shot = ReframeShot(
                 start_sec=t0,
                 end_sec=t1,
-                crop_x=main_cx,
+                crop_x=anchor.main_crop_x,
                 layout_type="split_facecam",
-                cam_box=cam_box,
-                corner=best_corner,
+                cam_box=anchor.cam_box,
+                corner=anchor.corner,
                 face_low=True,
                 content_box=content_box,
             )
-        elif studio_cov >= 0.40 and studio_hits:
-            med_cx = float(np.median([h[0] for h in studio_hits]))
-            med_cy = float(np.median([h[1] for h in studio_hits]))
+        elif mode == "studio_full":
+            st_hits = [
+                observations[k].studio_face
+                for k in range(r_s, r_e)
+                if observations[k].studio_face is not None
+            ]
+            if st_hits:
+                med_cx = float(np.median([h[0] for h in st_hits if h is not None]))
+                med_cy = float(np.median([h[1] for h in st_hits if h is not None]))
+            else:
+                med_cx, med_cy = 0.5, 0.45
             shot = ReframeShot(
                 start_sec=t0,
                 end_sec=t1,
@@ -1183,7 +1456,6 @@ def analyze_frames_for_hybrid_split(
                 face_low=(med_cy >= 0.55),
             )
         else:
-            # Type C (screen_fit): preserve the full 16:9 frame so titles, menus, and side previews never clip
             shot = ReframeShot(
                 start_sec=t0,
                 end_sec=t1,
@@ -1192,12 +1464,11 @@ def analyze_frames_for_hybrid_split(
                 content_box=full_box,
             )
 
-        # Merge adjacent shots with matching layout, framing, cam_box, and content_box
         if (
             shots
             and shots[-1].layout_type == shot.layout_type
             and shots[-1].cam_box == shot.cam_box
-            and shots[-1].content_box == shot.content_box
+            and _content_boxes_close(shots[-1].content_box, shot.content_box)
             and abs(shots[-1].crop_x - shot.crop_x) < 0.04
         ):
             prev = shots[-1]
@@ -1217,6 +1488,170 @@ def analyze_frames_for_hybrid_split(
     return shots if shots else [ReframeShot(0.0, dur, 0.5, "screen_fit", content_box=full_box)]
 
 
+def _content_boxes_close(
+    a: tuple[int, int, int, int] | None,
+    b: tuple[int, int, int, int] | None,
+    tol_px: int = 24,
+) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return all(abs(int(va) - int(vb)) <= tol_px for va, vb in zip(a, b))
+
+
+def _suppress_intra_scene_flicker(modes: list[str], min_run_frames: int) -> list[str]:
+    """Absorb short (< min_run_frames) mode flickers inside a single continuous scene."""
+    if len(modes) <= 1 or min_run_frames <= 1:
+        return list(modes)
+
+    out = list(modes)
+    for _ in range(6):
+        runs: list[list[int | str]] = []
+        s = 0
+        for i in range(1, len(out)):
+            if out[i] != out[s]:
+                runs.append([s, i, out[s]])
+                s = i
+        runs.append([s, len(out), out[s]])
+        if len(runs) <= 1:
+            break
+
+        changed = False
+        for r_idx, (rs, re, rmode) in enumerate(runs):
+            r_len = int(re) - int(rs)
+            if r_len >= min_run_frames:
+                continue
+            prev_r = runs[r_idx - 1] if r_idx > 0 else None
+            next_r = runs[r_idx + 1] if (r_idx + 1) < len(runs) else None
+            if prev_r is not None and next_r is not None:
+                if prev_r[2] == next_r[2]:
+                    replacement = str(prev_r[2])
+                else:
+                    prev_len = int(prev_r[1]) - int(prev_r[0])
+                    next_len = int(next_r[1]) - int(next_r[0])
+                    replacement = str(prev_r[2]) if prev_len >= next_len else str(next_r[2])
+            elif prev_r is not None:
+                replacement = str(prev_r[2])
+            elif next_r is not None:
+                replacement = str(next_r[2])
+            else:
+                continue
+
+            if replacement != rmode:
+                for k in range(int(rs), int(re)):
+                    out[k] = replacement
+                changed = True
+                break
+        if not changed:
+            break
+    return out
+
+
+def _suppress_cross_cut_flash_flicker(modes: list[str], sample_fps: float) -> list[str]:
+    """Eliminate sub-second fade-in letterbox flashes at 00:00 and < 1.2s flashbang sandwiches."""
+    if len(modes) <= 1:
+        return list(modes)
+
+    out = list(modes)
+    lead_max = max(1, int(round(sample_fps * 1.0)))
+    solid_min = max(2, int(round(sample_fps * 1.8)))
+    sandwich_max = max(1, int(round(sample_fps * 1.2)))
+
+    def _to_runs(seq: list[str]) -> list[tuple[int, int, str]]:
+        res: list[tuple[int, int, str]] = []
+        s = 0
+        for i in range(1, len(seq)):
+            if seq[i] != seq[s]:
+                res.append((s, i, seq[s]))
+                s = i
+        res.append((s, len(seq), seq[s]))
+        return res
+
+    runs = _to_runs(out)
+    # 1) Leading < 1.0s fade-in screen_fit before a solid active face shot
+    if (
+        len(runs) >= 2
+        and runs[0][2] == "screen_fit"
+        and (runs[0][1] - runs[0][0]) <= lead_max
+        and runs[1][2] in ("split_facecam", "studio_full")
+        and (runs[1][1] - runs[1][0]) >= solid_min
+    ):
+        for k in range(runs[0][0], runs[0][1]):
+            out[k] = runs[1][2]
+
+    # 2) < 1.2s screen_fit flash sandwiched between two identical active face modes
+    runs = _to_runs(out)
+    for idx in range(1, len(runs) - 1):
+        rs, re, rmode = runs[idx]
+        prev_mode = runs[idx - 1][2]
+        next_mode = runs[idx + 1][2]
+        if (
+            rmode == "screen_fit"
+            and (re - rs) <= sandwich_max
+            and prev_mode == next_mode
+            and prev_mode in ("split_facecam", "studio_full")
+        ):
+            for k in range(rs, re):
+                out[k] = prev_mode
+    return out
+
+
+def analyze_frames_for_hybrid_split(
+    frames_rgb: list[np.ndarray],
+    src_width: int,
+    src_height: int,
+    clip_duration: float,
+    sample_fps: float = 3.0,
+    min_corner_consistency: float = 0.45,
+    min_facecam_motion: float = 1.2,
+    hysteresis_sec: float = 4.5,
+    lookahead_start_sec: float = 3.0,
+    min_segment_sec: float = 1.35,
+    face_detector: Callable[[np.ndarray], list[tuple[int, int, int, int]]] | None = None,
+) -> list[ReframeShot]:
+    """Two-pass scene-aligned hybrid layout engine for 16:9 -> 9:16 Shorts:
+    - Type A (studio_full):   Large centered speaker -> 9:16 full-screen crop
+    - Type B (split_facecam): Live locked CornerAnchor + Content-ROI auto-zoom + hysteresis
+    - Type C (screen_fit):    Faceless screen / B-roll / static poster faces -> 16:9 blurred fit
+    """
+    dur = round(max(0.1, float(clip_duration)), 3)
+    full_box = (0, 0, max(2, int(src_width) & ~1), max(2, int(src_height) & ~1))
+    if not frames_rgb or src_width <= src_height:
+        return [ReframeShot(0.0, dur, 0.5, "studio_full")]
+
+    detector = face_detector if face_detector is not None else _build_default_face_detector()
+    if detector is None:
+        return [ReframeShot(0.0, dur, 0.5, "screen_fit", content_box=full_box)]
+
+    observations = scan_hybrid_observations(
+        frames_rgb=frames_rgb,
+        sample_fps=sample_fps,
+        face_detector=detector,
+    )
+    anchor = resolve_corner_anchor(
+        observations=observations,
+        src_width=src_width,
+        src_height=src_height,
+        sample_fps=sample_fps,
+        min_corner_consistency=min_corner_consistency,
+        min_facecam_motion=min_facecam_motion,
+    )
+    return build_hybrid_split_timeline(
+        observations=observations,
+        src_width=src_width,
+        src_height=src_height,
+        clip_duration=dur,
+        sample_fps=sample_fps,
+        anchor=anchor,
+        min_facecam_motion=min_facecam_motion,
+        hysteresis_sec=hysteresis_sec,
+        lookahead_start_sec=lookahead_start_sec,
+        min_segment_sec=min_segment_sec,
+        frames_rgb=frames_rgb,
+    )
+
+
 def compute_hybrid_split_shots(
     video_path: Path,
     start_sec: float,
@@ -1225,6 +1660,8 @@ def compute_hybrid_split_shots(
     src_height: int,
     sample_fps: float = 3.0,
     min_corner_consistency: float = 0.45,
+    min_facecam_motion: float = 1.2,
+    hysteresis_sec: float = 4.5,
 ) -> list[ReframeShot]:
     """Decode ONLY [start_sec, end_sec] at 3 FPS on CPU and build hybrid split shots."""
     dur = round(max(0.1, float(end_sec) - float(start_sec)), 3)
@@ -1247,4 +1684,6 @@ def compute_hybrid_split_shots(
         clip_duration=dur,
         sample_fps=sample_fps,
         min_corner_consistency=min_corner_consistency,
+        min_facecam_motion=min_facecam_motion,
+        hysteresis_sec=hysteresis_sec,
     )

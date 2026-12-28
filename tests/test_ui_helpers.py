@@ -26,8 +26,11 @@ from ui import (
     get_analysis_cache_stats,
     normalize_editor_format,
     normalize_montage_game_profile,
+    normalize_rough_mode,
     resolve_ai_action_guard_state,
     resolve_ai_status_badge,
+    resolve_drop_mode_transition,
+    resolve_multiclip_timeline_format,
     resolve_shorts_middle_card_mode,
 )
 
@@ -35,7 +38,7 @@ from ui import (
 def test_app_version_and_settings_backwards_compat(tmp_path: Path) -> None:
     import struct
 
-    assert APP_VERSION == "v1.3.0"
+    assert APP_VERSION == "v1.4.0"
     assert APP_ICON_PATH.is_file()
     ico_hdr = APP_ICON_PATH.read_bytes()[:6]
     reserved, ico_type, img_count = struct.unpack("<HHH", ico_hdr)
@@ -403,3 +406,214 @@ def test_hud_ai_status_badge_gemini_and_ollama_states() -> None:
     assert status == "off"
     assert tr.t(lbl_key, **lbl_kw) == "AI Kapalı"
     assert en.t(lbl_key, **lbl_kw) == "AI Off"
+
+
+def test_hide_multiclip_order_tip_default_and_persistence(tmp_path: Path) -> None:
+    default_cfg = UserSettings()
+    assert default_cfg.hide_multiclip_order_tip is False
+
+    settings_file = tmp_path / "user_settings.json"
+    with mock.patch("ui.SETTINGS_FILE", settings_file):
+        UserSettings(hide_multiclip_order_tip=True).save()
+        reloaded = UserSettings.load()
+        assert reloaded.hide_multiclip_order_tip is True
+
+
+def test_drop_mode_auto_switch_single_to_multi(tmp_path: Path) -> None:
+    assert normalize_rough_mode("single") == "single"
+    assert normalize_rough_mode("multi") == "multi"
+    assert normalize_rough_mode("invalid") == "single"
+
+    # 1 file in single mode stays single
+    assert resolve_drop_mode_transition("single", 1) == "single"
+    # 2+ files in single mode automatically switch to multi
+    assert resolve_drop_mode_transition("single", 2) == "multi"
+    assert resolve_drop_mode_transition("single", 5) == "multi"
+    # Already in multi stays multi
+    assert resolve_drop_mode_transition("multi", 1) == "multi"
+    assert resolve_drop_mode_transition("multi", 3) == "multi"
+
+    try:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.app import KlipTaktWindow
+    except ImportError:
+        return
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    settings_file = tmp_path / "user_settings.json"
+    f1 = tmp_path / "clip1.mp4"
+    f2 = tmp_path / "clip2.mp4"
+    f1.write_bytes(b"a")
+    f2.write_bytes(b"b")
+
+    with mock.patch("ui.SETTINGS_FILE", settings_file):
+        UserSettings(ui_lang="tr", hide_multiclip_order_tip=True).save()
+        win = KlipTaktWindow()
+        try:
+            assert win.rough_mode == "single"
+            with mock.patch.object(win, "_load_multi_video_paths") as mock_load:
+                win._on_multiple_files_dropped([str(f1), str(f2)])
+                assert win.rough_mode == "multi"
+                assert win.btns_rough_mode["multi"].property("active") == "true"
+                mock_load.assert_called_once()
+        finally:
+            win.close()
+
+
+def test_multiclip_first_clip_timeline_format_policy(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from core.media_info import ClipMeta
+
+    c_4k = ClipMeta(
+        path=tmp_path / "c1.mp4",
+        filename="c1.mp4",
+        duration_sec=12.0,
+        width=3840,
+        height=2160,
+        fps=60.0,
+        fps_num=60,
+        fps_den=1,
+        audio_track_count=1,
+        creation_time=datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc),
+        creation_time_source="metadata",
+    )
+    c_1080 = ClipMeta(
+        path=tmp_path / "c2.mp4",
+        filename="c2.mp4",
+        duration_sec=10.0,
+        width=1920,
+        height=1080,
+        fps=30.0,
+        fps_num=30,
+        fps_den=1,
+        audio_track_count=1,
+        creation_time=datetime(2026, 1, 1, 10, 2, 0, tzinfo=timezone.utc),
+        creation_time_source="metadata",
+    )
+
+    # Not customized: switching 1st clip from 4K60 to 1080p30 updates format to 1080p30
+    auto_fmt = resolve_multiclip_timeline_format(
+        [c_1080, c_4k],
+        current_width=3840,
+        current_height=2160,
+        current_fps=60.0,
+        user_customized=False,
+    )
+    assert auto_fmt == (1920, 1080, 30.0)
+
+    # User customized: switching 1st clip preserves user's custom 2560x1440 @ 24fps
+    kept_fmt = resolve_multiclip_timeline_format(
+        [c_1080, c_4k],
+        current_width=2560,
+        current_height=1440,
+        current_fps=24.0,
+        user_customized=True,
+    )
+    assert kept_fmt == (2560, 1440, 24.0)
+
+    try:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.multiclip_dialog import MultiClipOrderDialog
+    except ImportError:
+        return
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    settings_file = tmp_path / "user_settings.json"
+    with mock.patch("ui.SETTINGS_FILE", settings_file):
+        settings = UserSettings(ui_lang="tr", hide_multiclip_order_tip=False)
+        i18n = I18n("tr")
+        dlg = MultiClipOrderDialog(
+            clips=[c_4k, c_1080],
+            timeline_width=3840,
+            timeline_height=2160,
+            timeline_fps=60.0,
+            user_customized_format=False,
+            settings=settings,
+            i18n=i18n,
+        )
+        try:
+            assert (dlg.timeline_width, dlg.timeline_height, dlg.timeline_fps) == (3840, 2160, 60.0)
+
+            # Move 2nd clip (1080p30) up to 1st -> auto-updates format because not customized
+            dlg._move_clip(1, -1)
+            assert dlg.clips[0].filename == "c2.mp4"
+            assert (dlg.timeline_width, dlg.timeline_height, dlg.timeline_fps) == (1920, 1080, 30.0)
+
+            # User manually picks 2560x1440 and 24 fps
+            idx_res = next(
+                (i for i in range(dlg.combo_res.count()) if dlg.combo_res.itemData(i) == (2560, 1440)),
+                -1,
+            )
+            idx_fps = next(
+                (i for i in range(dlg.combo_fps.count()) if abs(float(dlg.combo_fps.itemData(i)) - 24.0) <= 0.02),
+                -1,
+            )
+            assert idx_res >= 0 and idx_fps >= 0
+            dlg.combo_res.setCurrentIndex(idx_res)
+            dlg.combo_fps.setCurrentIndex(idx_fps)
+            assert dlg.user_customized_format is True
+
+            # Move 4K clip back to 1st -> user's manual selection MUST be preserved
+            dlg._move_clip(1, -1)
+            assert dlg.clips[0].filename == "c1.mp4"
+            assert (dlg.timeline_width, dlg.timeline_height, dlg.timeline_fps) == (2560, 1440, 24.0)
+
+            # Toggle "Bir daha gösterme" checkbox and confirm -> persisted to UserSettings
+            assert dlg.chk_hide_tip.isVisible() or not settings.hide_multiclip_order_tip
+            dlg.chk_hide_tip.setChecked(True)
+            dlg._on_confirm()
+            assert settings.hide_multiclip_order_tip is True
+            assert UserSettings.load().hide_multiclip_order_tip is True
+        finally:
+            dlg.close()
+
+
+def test_multiclip_locale_keys_present_in_all_five_languages() -> None:
+    import json
+
+    required_keys = [
+        "rough_param_mode_title",
+        "rough_mode_single",
+        "rough_mode_multi",
+        "rough_mode_desc_single",
+        "rough_mode_desc_multi",
+        "drop_title_multi",
+        "drop_subtitle_multi",
+        "dialog_select_videos_multi",
+        "probing_multiclip",
+        "multiclip_summary_fmt",
+        "multiclip_mixed_format_badge",
+        "multiclip_btn_order_format",
+        "multiclip_btn_add_clips",
+        "multiclip_dialog_title",
+        "multiclip_order_tip_text",
+        "multiclip_hide_tip_checkbox",
+        "multiclip_lbl_resolution",
+        "multiclip_lbl_fps",
+        "multiclip_btn_sort_time",
+        "multiclip_btn_sort_name",
+        "multiclip_btn_confirm",
+        "multiclip_dialog_summary_fmt",
+        "multiclip_progress_prefix",
+        "done_multi_rough_cut",
+        "done_multi_rough_cut_skipped",
+        "info_multi_rough_cut",
+        "info_single_only_tab_hint",
+    ]
+    locales_dir = Path(__file__).resolve().parent.parent / "locales"
+    for lang in ("tr", "en", "de", "ru", "zh"):
+        data = json.loads((locales_dir / f"{lang}.json").read_text(encoding="utf-8"))
+        for key in required_keys:
+            assert key in data and isinstance(data[key], str) and data[key].strip(), (
+                f"Missing or empty key '{key}' in locales/{lang}.json"
+            )

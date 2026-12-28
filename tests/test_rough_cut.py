@@ -6,11 +6,18 @@ from unittest import mock
 
 import numpy as np
 
+import pytest
+
+import core.logging_utils as log_utils
 from core.rough_cut import (
+    CUT_PROFILES,
+    RoughCutCandidateSegment,
     _compute_keep_zones,
     _filter_whisper_words,
     analyze_video_for_rough_cut,
+    apply_reaction_preroll,
     build_rough_cut_plan,
+    resolve_profile_reaction_params,
 )
 from core.transcriber import TranscriptResult, TranscriptSegment, WordTimestamp
 
@@ -341,3 +348,263 @@ def test_cut_profiles_padding_preroll_and_zero_word_mic_noise_filter(tmp_path: P
     assert len(plan["klipler"]) == 1
     assert plan["klipler"][0]["start_sec"] == 9.55
     assert plan["klipler"][0]["end_sec"] == 11.75
+
+
+def _make_speech_analysis(
+    tmp_path: Path,
+    video_name: str,
+    duration_sec: float,
+    word_blocks: list[tuple[str, float, float]],
+    peak_seconds: list[int] | None = None,
+) -> dict:
+    peaks = set(peak_seconds or [])
+    max_sec = max(1, int(duration_sec))
+    return {
+        "video_adi": video_name,
+        "video_yolu": str(tmp_path / video_name),
+        "video_bilgisi": {
+            "sure_sn": duration_sec,
+            "genislik": 1920,
+            "yukseklik": 1080,
+            "fps": 60.0,
+            "fps_num": 60,
+            "fps_den": 1,
+        },
+        "ses_kanallari": {
+            "mikrofon_kanal_no": 1,
+            "oyun_kanal_no": 2,
+            "ikincil_konusma_kanal_no": None,
+            "miks_kanal_no": None,
+            "kanallar": [{"kanal_no": 1, "channels": 1, "sample_rate": 48000}],
+        },
+        "transkript": {
+            "kelimeler": [
+                {"kelime": txt, "baslangic": s, "bitis": e, "olasilik": 0.96}
+                for txt, s, e in word_blocks
+            ]
+        },
+        "oyun_enerji": {
+            "yuzdelikler": {"peak_100ms_dbfs": {"p90": -20.0}, "rms_dbfs": {"p90": -28.0}},
+            "saniye_bazli": [
+                {
+                    "saniye": sec,
+                    "aksiyon_piki": sec in peaks,
+                    "peak_100ms_dbfs": -8.0 if sec in peaks else -50.0,
+                    "rms_dbfs": -16.0 if sec in peaks else -55.0,
+                }
+                for sec in range(max_sec)
+            ],
+        },
+    }
+
+
+def test_reaction_preroll_fluent_chat_no_bloat(tmp_path: Path) -> None:
+    """1. Fluent chat test: 1.0s, 3.0s, and 6.5s pauses between speech blocks must NEVER trigger
+    reaction pre-roll; standard narrow pad_start (0.45s in tight) is preserved.
+    """
+    # Blocks separated by 1.0s (4.0->5.0), 3.0s (7.0->10.0), and 6.5s (12.0->18.5)
+    segs = [
+        RoughCutCandidateSegment(1.55, 4.55, "speech", raw_start_sec=2.0, raw_end_sec=4.0),
+        RoughCutCandidateSegment(4.55, 7.55, "speech", raw_start_sec=5.0, raw_end_sec=7.0),
+        RoughCutCandidateSegment(9.55, 12.55, "speech", raw_start_sec=10.0, raw_end_sec=12.0),
+        RoughCutCandidateSegment(18.05, 20.55, "speech", raw_start_sec=18.5, raw_end_sec=20.0),
+    ]
+    res = apply_reaction_preroll(segs, reaction_silence_threshold_sec=8.0, reaction_preroll_sec=4.0)
+    assert res.triggered_count == 0
+    assert res.rescued_sec == 0.0
+    assert res.intervals[-1][0] == pytest.approx(18.05)  # 6.5s gap stays at 18.5 - 0.45 = 18.05
+
+    analysis = _make_speech_analysis(
+        tmp_path,
+        "chat.mp4",
+        duration_sec=30.0,
+        word_blocks=[
+            ("Selam", 2.0, 4.0),
+            ("devam", 5.0, 7.0),     # 1.0s silence
+            ("evet", 10.0, 12.0),    # 3.0s silence
+            ("aynen", 18.5, 20.0),   # 6.5s silence (< 8.0s)
+        ],
+    )
+    with mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_path / "klipTakt.log"):
+        plan = build_rough_cut_plan(analysis, tmp_path / "chat_plan.json", profile_key="tight")
+    assert plan["ozet"]["tepki_on_payi_tetikleme"] == 0
+    last_clip = plan["klipler"][-1]
+    assert last_clip["start_sec"] == pytest.approx(18.5 - 0.45)
+
+
+def test_reaction_preroll_triggers_after_8s_and_15s_silence_and_logs(tmp_path: Path) -> None:
+    """2. Long-silence reaction test: exact 8.0s and 15.0s silences trigger reaction_preroll_sec (4.0s)
+    and emit a single-line diagnostic summary log with trigger count and rescued seconds.
+    """
+    # Block 1: 2.0..4.0
+    # Block 2: 12.0..14.0 (exact 8.0s silence -> opens back 4.0s to 8.0s)
+    # Block 3: 29.0..31.0 (15.0s silence -> opens back 4.0s to 25.0s)
+    analysis = _make_speech_analysis(
+        tmp_path,
+        "dive_bomb.mp4",
+        duration_sec=40.0,
+        word_blocks=[
+            ("Başlıyoruz.", 2.0, 4.0),
+            ("Ağzına_attım!", 12.0, 14.0),
+            ("Yamulttum!", 29.0, 31.0),
+        ],
+    )
+    diag_log = tmp_path / "klipTakt.log"
+    with mock.patch.object(log_utils, "DIAG_LOG_PATH", diag_log):
+        plan = build_rough_cut_plan(analysis, tmp_path / "dive_plan.json", profile_key="balanced")
+
+    assert plan["ozet"]["tepki_on_payi_tetikleme"] == 2
+    # Each trigger rescued (4.0 - 0.55) = 3.45s -> total 6.90s rescued
+    assert plan["ozet"]["tepki_on_payi_kurtarilan_sn"] == pytest.approx(6.90, abs=0.02)
+
+    # Clip 1: 2.0 - 0.55 = 1.45 .. 4.65; Clip 2: 12.0 - 4.0 = 8.00 .. 14.65 (gap 3.35 < balanced merge_gap 3.5 -> merged 1.45..14.65 or check tight/intervals)
+    # Let's also verify exact unmerged starts via apply_reaction_preroll and tight/balanced starts:
+    direct = apply_reaction_preroll(
+        [
+            RoughCutCandidateSegment(1.45, 4.65, "speech", raw_start_sec=2.0, raw_end_sec=4.0),
+            RoughCutCandidateSegment(11.45, 14.65, "speech", raw_start_sec=12.0, raw_end_sec=14.0),
+            RoughCutCandidateSegment(28.45, 31.65, "speech", raw_start_sec=29.0, raw_end_sec=31.0),
+        ],
+        reaction_silence_threshold_sec=8.0,
+        reaction_preroll_sec=4.0,
+    )
+    assert direct.triggered_count == 2
+    assert direct.intervals[1][0] == pytest.approx(8.0)   # 12.0 - 4.0
+    assert direct.intervals[2][0] == pytest.approx(25.0)  # 29.0 - 4.0
+    assert plan["klipler"][-1]["start_sec"] == pytest.approx(25.0)
+
+    log_txt = diag_log.read_text(encoding="utf-8")
+    assert "rough_cut_reaction_preroll video=dive_bomb.mp4 profile=balanced triggered=2 rescued_sec=6.90" in log_txt
+
+
+def test_reaction_preroll_record_start_protection_first_segment(tmp_path: Path) -> None:
+    """3. Record-start protection: when the very first speech begins at t=14.0s (no prior kept segment),
+    reaction pre-roll must NOT trigger or pull in 4s of OBS startup dead air.
+    """
+    analysis = _make_speech_analysis(
+        tmp_path,
+        "late_start.mp4",
+        duration_sec=30.0,
+        word_blocks=[("İlk_cümle", 14.0, 16.5)],
+    )
+    with mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_path / "klipTakt.log"):
+        plan = build_rough_cut_plan(analysis, tmp_path / "late_plan.json", profile_key="balanced")
+
+    assert plan["ozet"]["tepki_on_payi_tetikleme"] == 0
+    assert len(plan["klipler"]) == 1
+    assert plan["klipler"][0]["start_sec"] == pytest.approx(14.0 - 0.55)  # 13.45, NOT 10.0!
+
+
+def test_reaction_preroll_game_action_priority_and_overlap_guard(tmp_path: Path) -> None:
+    """4. Game-action priority & overlap clamp:
+    - If a game-action block ends 1.5s before speech, gap < 8.0s so no redundant extension occurs.
+    - Even with custom aggressive parameters, new_start never crosses prev_kept_end or 0.0.
+    """
+    # Speech 1: 1.0..3.0; Game action peak @ 16s -> kept action [10.5..18.5]; Speech 2 @ 20.0..22.0 (1.5s after action end!)
+    segs = [
+        RoughCutCandidateSegment(0.45, 3.65, "speech", raw_start_sec=1.0, raw_end_sec=3.0),
+        RoughCutCandidateSegment(10.5, 18.5, "action", raw_start_sec=10.5, raw_end_sec=18.5),
+        RoughCutCandidateSegment(19.45, 22.65, "speech", raw_start_sec=20.0, raw_end_sec=22.0),
+    ]
+    res = apply_reaction_preroll(segs, reaction_silence_threshold_sec=8.0, reaction_preroll_sec=4.0)
+    assert res.triggered_count == 0
+    assert res.intervals[2][0] == pytest.approx(19.45)
+
+    # Overlap safety when custom preroll (12.0s) > gap (8.5s): clamped strictly to prev_kept_end (4.65s)
+    clamp_res = apply_reaction_preroll(
+        [
+            RoughCutCandidateSegment(1.45, 4.65, "speech", raw_start_sec=2.0, raw_end_sec=4.0),
+            RoughCutCandidateSegment(11.95, 14.65, "speech", raw_start_sec=12.5, raw_end_sec=14.0),
+        ],
+        reaction_silence_threshold_sec=8.0,
+        reaction_preroll_sec=12.0,
+    )
+    assert clamp_res.triggered_count == 1
+    assert clamp_res.intervals[1][0] == pytest.approx(4.65)
+    assert all(0.0 <= s < e for s, e in clamp_res.intervals)
+
+
+def test_reaction_preroll_profiles_and_multiclip_local_zero_isolation(tmp_path: Path) -> None:
+    """5. Profile defaults (tight=3.0s, balanced=4.0s, relaxed=4.5s, standalone=8.0/4.0s)
+    and Multi-Clip per-clip [0, clip_duration] isolation (Clip 1 end never leaks into Clip 2).
+    """
+    from core.pipeline import MultiClipRoughCutConfig, run_multi_clip_rough_cut_pipeline
+
+    assert resolve_profile_reaction_params(None) == (8.0, 4.0)
+    assert resolve_profile_reaction_params("tight") == (8.0, 3.0)
+    assert resolve_profile_reaction_params("balanced") == (8.0, 4.0)
+    assert resolve_profile_reaction_params("relaxed") == (8.0, 4.5)
+    assert CUT_PROFILES["tight"].reaction_preroll_sec == 3.0
+    assert CUT_PROFILES["balanced"].reaction_preroll_sec == 4.0
+    assert CUT_PROFILES["relaxed"].reaction_preroll_sec == 4.5
+
+    analysis_single = _make_speech_analysis(
+        tmp_path,
+        "prof.mp4",
+        duration_sec=35.0,
+        word_blocks=[("Bir", 1.0, 2.5), ("Tepki!", 20.0, 22.0)],
+    )
+    with mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_path / "klipTakt.log"):
+        p_tight = build_rough_cut_plan(analysis_single, tmp_path / "p_tight.json", profile_key="tight")
+        p_bal = build_rough_cut_plan(analysis_single, tmp_path / "p_bal.json", profile_key="balanced")
+        p_rel = build_rough_cut_plan(analysis_single, tmp_path / "p_rel.json", profile_key="relaxed")
+
+    assert p_tight["klipler"][-1]["start_sec"] == pytest.approx(20.0 - 3.0)
+    assert p_bal["klipler"][-1]["start_sec"] == pytest.approx(20.0 - 4.0)
+    assert p_rel["klipler"][-1]["start_sec"] == pytest.approx(20.0 - 4.5)
+
+    # Multi-Clip isolation:
+    # Clip 1 (30s): ends speech at 5.0s (leaving 25s trailing silence at end of Clip 1).
+    # Clip 2 (30s): first speech starts at 11.0s (record-start guard MUST hold -> 11.0 - 0.55 = 10.45s, NOT 7.0s!),
+    #               second speech starts at 24.0s after 11.5s silence in Clip 2 -> triggers 24.0 - 4.0 = 20.0s!
+    c1 = tmp_path / "mc_1.mp4"
+    c2 = tmp_path / "mc_2.mp4"
+    c1.write_bytes(b"1111")
+    c2.write_bytes(b"222222")
+
+    data_map = {
+        "mc_1.mp4": _make_speech_analysis(tmp_path, "mc_1.mp4", 30.0, [("Klip1", 2.0, 5.0)]),
+        "mc_2.mp4": _make_speech_analysis(
+            tmp_path,
+            "mc_2.mp4",
+            30.0,
+            [("Klip2_Bas", 11.0, 12.5), ("Klip2_Tepki", 24.0, 26.0)],
+        ),
+    }
+
+    captured_entries: list = []
+
+    def _spy_davinci(clip_entries, output_fcpxml_path, **kwargs):
+        captured_entries.extend(clip_entries)
+        output_fcpxml_path.parent.mkdir(parents=True, exist_ok=True)
+        output_fcpxml_path.write_text("<fcpxml/>", encoding="utf-8")
+        return output_fcpxml_path, {}
+
+    cfg = MultiClipRoughCutConfig(
+        clip_paths=[c1, c2],
+        output_dir=tmp_path / "mc_out",
+        project_name="mc_test",
+        editor_format="davinci",
+        cut_profile="balanced",
+    )
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_path / "klipTakt.log"),
+        mock.patch("core.pipeline.CACHE_DIR", tmp_path / "cache"),
+        mock.patch(
+            "core.pipeline.analyze_video_for_rough_cut",
+            side_effect=lambda video_path, **kw: (tmp_path / "a.json", data_map[video_path.name]),
+        ),
+        mock.patch("core.pipeline.export_multiclip_davinci_fcpxml", side_effect=_spy_davinci),
+    ):
+        run_multi_clip_rough_cut_pipeline(cfg)
+
+    assert len(captured_entries) == 2
+    clip2_segs = captured_entries[1].segments
+    assert len(clip2_segs) == 2
+    # Clip 2's 1st speech isolated from Clip 1's end -> standard 0.55s pad_start (10.45s)
+    assert clip2_segs[0]["start_sec"] == pytest.approx(11.0 - 0.55)
+    # Clip 2's 2nd speech triggered 4.0s reaction pre-roll (20.0s)
+    assert clip2_segs[1]["start_sec"] == pytest.approx(24.0 - 4.0)
+    for entry in captured_entries:
+        for seg in entry.segments:
+            assert 0.0 <= seg["start_sec"] < seg["end_sec"] <= 30.0

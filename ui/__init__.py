@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from core.gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_MODEL_CHOICES
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-APP_VERSION = "v1.3.0"
+APP_VERSION = "v1.4.0"
 APP_ICON_PATH = PROJECT_ROOT / "assets" / "kliptakt.ico"
 LOCALES_DIR = PROJECT_ROOT / "locales"
 SETTINGS_FILE = PROJECT_ROOT / "user_settings.json"
@@ -22,8 +22,11 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 
 SUPPORTED_UI_LANGS = ("tr", "en", "de", "ru", "zh")
 VALID_EDITOR_FORMATS: tuple[str, ...] = ("davinci", "premiere", "both")
+VALID_ROUGH_MODES: tuple[str, ...] = ("single", "multi")
+VALID_MULTICLIP_BROLL_MODES: tuple[str, ...] = ("keep_short", "disable_short", "skip")
 VALID_MONTAGE_GAME_PROFILES: tuple[str, ...] = ("generic", "war_thunder")
 VALID_SHORTS_VIDEO_ENCODERS: tuple[str, ...] = ("auto", "cpu")
+VALID_SHORTS_MAX_CLIPS: tuple[int, ...] = (3, 5, 8)
 WHISPER_MODEL_CHOICES: tuple[str, ...] = ("large-v3", "medium", "small", "base")
 DEFAULT_GEMINI_UI_MODELS: tuple[str, ...] = GEMINI_MODEL_CHOICES
 DEFAULT_OLLAMA_UI_MODELS: tuple[str, ...] = (
@@ -43,6 +46,40 @@ def normalize_editor_format(code: str | None) -> str:
     return clean if clean in VALID_EDITOR_FORMATS else "davinci"
 
 
+def normalize_rough_mode(code: str | None) -> str:
+    """Normalize Rough Cut mode to ('single', 'multi')."""
+    clean = str(code or "").strip().lower()
+    return clean if clean in VALID_ROUGH_MODES else "single"
+
+
+def normalize_multiclip_broll_mode(code: str | None) -> str:
+    """Normalize Multi-Clip silent B-Roll policy to ('keep_short', 'disable_short', 'skip')."""
+    clean = str(code or "").strip().lower()
+    return clean if clean in VALID_MULTICLIP_BROLL_MODES else "keep_short"
+
+
+def resolve_drop_mode_transition(current_mode: str, dropped_file_count: int) -> str:
+    """Auto-switch Rough Cut from 'single' to 'multi' when 2+ video files are dropped."""
+    eff = normalize_rough_mode(current_mode)
+    if int(dropped_file_count) >= 2:
+        return "multi"
+    return eff
+
+
+def resolve_multiclip_timeline_format(
+    clips: list[Any],
+    current_width: int,
+    current_height: int,
+    current_fps: float,
+    user_customized: bool,
+) -> tuple[int, int, float]:
+    """Update default timeline format from the 1st clip unless the user manually customized it."""
+    if user_customized or not clips:
+        return int(current_width), int(current_height), float(current_fps)
+    first = clips[0]
+    return int(first.width), int(first.height), float(first.fps)
+
+
 def normalize_montage_game_profile(code: str | None) -> str:
     """Normalize Shorts Action Montage game profile to ('generic', 'war_thunder')."""
     clean = str(code or "").strip().lower()
@@ -53,6 +90,15 @@ def normalize_shorts_video_encoder(code: str | None) -> str:
     """Normalize Shorts H.264 encoder preference to ('auto', 'cpu')."""
     clean = str(code or "").strip().lower()
     return clean if clean in VALID_SHORTS_VIDEO_ENCODERS else "auto"
+
+
+def normalize_shorts_max_clips(value: Any) -> int:
+    """Normalize Shorts Story max_clips UI setting to one of (3, 5, 8), defaulting to 5."""
+    try:
+        iv = int(value)
+    except (TypeError, ValueError):
+        return 5
+    return iv if iv in VALID_SHORTS_MAX_CLIPS else 5
 
 
 def resolve_shorts_middle_card_mode(shorts_style: str | None) -> str:
@@ -267,6 +313,7 @@ class UserSettings:
     framing_mode: str = "center"  # "center" | "podcast" | "split_facecam"
     shorts_output_mode: str = "mp4_davinci"  # "mp4_only" | "mp4_davinci" | "mp4_premiere" | "davinci_only" | "premiere_only"
     shorts_video_encoder: str = "auto"  # "auto" | "cpu"
+    shorts_max_clips: int = 5  # 3 | 5 | 8 (strict upper ceiling, default 5)
     ollama_model: str = "qwen2.5:7b"
     ollama_url: str = "http://127.0.0.1:11434"
     whisper_model: str = "large-v3"
@@ -277,6 +324,9 @@ class UserSettings:
     # AI Edit settings
     ai_edit_aggressiveness: str = "balanced"  # "light" | "balanced" | "strict"
     ai_edit_output_mode: str = "cut"  # "cut" | "disable"
+    # Multi-clip Vlog settings
+    hide_multiclip_order_tip: bool = False
+    multiclip_broll_mode: str = "keep_short"  # "keep_short" | "disable_short" | "skip"
 
     def resolved_output_dir(self) -> Path:
         if self.output_dir.strip():
@@ -355,7 +405,7 @@ QPushButton#ModeTab {
     color: #94A3B8;
     border: 1.5px solid transparent;
     border-radius: 10px;
-    padding: 8px 15px;
+    padding: 7px 13px;
     font-size: 13px;
     font-weight: 600;
 }
@@ -541,7 +591,7 @@ QPushButton#SegBtn {
     color: #94A3B8;
     border: 1px solid transparent;
     border-radius: 7px;
-    padding: 6px 10px;
+    padding: 6px 6px;
     font-size: 12px;
     font-weight: 600;
 }

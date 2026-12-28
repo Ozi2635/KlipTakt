@@ -56,11 +56,20 @@ from core.audio_analyzer import (
     extract_thumbnail,
     probe_media,
 )
+from core.media_info import (
+    ClipMeta,
+    probe_clip_metadata,
+    sanitize_project_name,
+    sort_clips_by_creation_time,
+    suggest_multiclip_project_name,
+)
 from core.pipeline import (
     AIEditConfig,
+    MultiClipRoughCutConfig,
     RoughCutConfig,
     ShortsConfig,
     run_ai_edit_pipeline,
+    run_multi_clip_rough_cut_pipeline,
     run_rough_cut_pipeline,
     run_shorts_pipeline,
 )
@@ -73,11 +82,17 @@ from ui import (
     UserSettings,
     normalize_editor_format,
     normalize_montage_game_profile,
+    normalize_multiclip_broll_mode,
+    normalize_rough_mode,
+    normalize_shorts_max_clips,
     normalize_shorts_video_encoder,
     resolve_ai_action_guard_state,
     resolve_ai_status_badge,
+    resolve_drop_mode_transition,
+    resolve_multiclip_timeline_format,
     resolve_shorts_middle_card_mode,
 )
+from ui.multiclip_dialog import MultiClipOrderDialog, _format_fps_label
 from ui.settings_dialog import SettingsDialog
 from ui.shorts_wizard import ShortsWizardDialog
 
@@ -121,6 +136,33 @@ class MediaInspectWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class MultiClipInspectWorker(QThread):
+    """Background ffprobe inspector for multi-clip vlog loading without freezing the UI."""
+
+    inspected = Signal(list, bool, bool)  # (list[ClipMeta], append, auto_open)
+    failed = Signal(str)
+
+    def __init__(self, paths: list[Path], append: bool = False, auto_open: bool = True) -> None:
+        super().__init__()
+        self.paths = [Path(p).resolve() for p in paths]
+        self.append = append
+        self.auto_open = auto_open
+
+    def run(self) -> None:
+        try:
+            metas: list[ClipMeta] = []
+            for p in self.paths:
+                try:
+                    metas.append(probe_clip_metadata(p))
+                except Exception:
+                    continue
+            if not self.append:
+                metas = sort_clips_by_creation_time(metas)
+            self.inspected.emit(metas, self.append, self.auto_open)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class ProcessingWorker(QThread):
     """Thin background QThread wrapper around headless core.pipeline functions."""
 
@@ -140,6 +182,11 @@ class ProcessingWorker(QThread):
         secondary_speech_track: int | None = None,
         edit_note: str = "",
         gemini_error_labels: dict[str, str] | None = None,
+        multi_clip_paths: list[Path] | None = None,
+        timeline_width: int | None = None,
+        timeline_height: int | None = None,
+        timeline_fps: float | None = None,
+        project_name: str = "vlog",
     ) -> None:
         super().__init__()
         self.mode = mode
@@ -151,6 +198,11 @@ class ProcessingWorker(QThread):
         self.secondary_speech_track = secondary_speech_track
         self.edit_note = edit_note
         self.gemini_error_labels = gemini_error_labels or {}
+        self.multi_clip_paths = list(multi_clip_paths or [])
+        self.timeline_width = timeline_width
+        self.timeline_height = timeline_height
+        self.timeline_fps = timeline_fps
+        self.project_name = project_name
         self.controller = ProcessController()
 
     def request_cancel(self) -> None:
@@ -190,6 +242,38 @@ class ProcessingWorker(QThread):
                     progress_callback=self.progress.emit,
                 )
                 self.completed.emit("rough_cut", result)
+            elif self.mode == "multi_rough_cut":
+                cfg_m = MultiClipRoughCutConfig(
+                    clip_paths=self.multi_clip_paths,
+                    output_dir=self.settings.resolved_output_dir(),
+                    project_name=self.project_name,
+                    timeline_width=self.timeline_width,
+                    timeline_height=self.timeline_height,
+                    timeline_fps=self.timeline_fps,
+                    speech_lang=self.settings.speech_lang,
+                    hardware=self.settings.hardware,
+                    editor_format=normalize_editor_format(self.settings.editor_format),
+                    cut_profile=self.settings.cut_profile,
+                    use_custom_cut=self.settings.use_custom_cut,
+                    custom_pad_start=self.settings.custom_pad_start,
+                    custom_pad_end=self.settings.custom_pad_end,
+                    custom_max_silence=self.settings.custom_max_silence,
+                    custom_merge_gap=self.settings.custom_merge_gap,
+                    custom_action_pre=self.settings.custom_action_pre,
+                    custom_action_post=self.settings.custom_action_post,
+                    custom_control_max=self.settings.custom_control_max,
+                    initial_prompt=self.settings.initial_prompt,
+                    model_name=self.settings.whisper_model,
+                    broll_mode=normalize_multiclip_broll_mode(
+                        self.settings.multiclip_broll_mode
+                    ),
+                )
+                result = run_multi_clip_rough_cut_pipeline(
+                    config=cfg_m,
+                    controller=self.controller,
+                    progress_callback=self.progress.emit,
+                )
+                self.completed.emit("multi_rough_cut", result)
             elif self.mode == "shorts":
                 cfg_s = ShortsConfig(
                     output_dir=self.settings.resolved_output_dir(),
@@ -216,6 +300,7 @@ class ProcessingWorker(QThread):
                     video_encoder=normalize_shorts_video_encoder(
                         self.settings.shorts_video_encoder
                     ),
+                    max_clips=normalize_shorts_max_clips(self.settings.shorts_max_clips),
                 )
                 result = run_shorts_pipeline(
                     video_path=self.video_path,
@@ -387,6 +472,7 @@ class DropZoneFrame(QFrame):
     """Dashed drag-and-drop & click-to-browse container (zero file copying)."""
 
     file_dropped = Signal(str)
+    files_dropped = Signal(list)
     clicked_empty = Signal()
 
     def __init__(self, parent=None) -> None:
@@ -431,12 +517,19 @@ class DropZoneFrame(QFrame):
         self.setProperty("dragOver", "false")
         self.style().unpolish(self)
         self.style().polish(self)
+        valid_paths: list[str] = []
         for url in event.mimeData().urls():
             local = url.toLocalFile()
             if local and Path(local).suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS:
-                self.file_dropped.emit(local)
-                event.acceptProposedAction()
-                return
+                valid_paths.append(local)
+        if len(valid_paths) >= 2:
+            self.files_dropped.emit(valid_paths)
+            event.acceptProposedAction()
+            return
+        if len(valid_paths) == 1:
+            self.file_dropped.emit(valid_paths[0])
+            event.acceptProposedAction()
+            return
         event.ignore()
 
 
@@ -449,23 +542,32 @@ class KlipTaktWindow(QMainWindow):
         self.i18n = I18n(self.settings.ui_lang)
 
         self.active_mode = "rough_cut"  # "rough_cut" | "shorts" | "ai_edit"
+        self.rough_mode = "single"  # "single" | "multi"
         self.current_video: Path | None = None
         self.current_probe: dict[str, Any] = {}
         self.current_tracks: list[dict[str, Any]] = []
         self.mic_track_no: int | None = None
         self.game_track_no: int | None = None
         self.secondary_speech_track_no: int | None = None
+        self.multi_clips: list[ClipMeta] = []
+        self.multi_timeline_width: int = 1920
+        self.multi_timeline_height: int = 1080
+        self.multi_timeline_fps: float = 60.0
+        self.multi_user_customized_format: bool = False
+        self.multi_project_name: str = ""
+        self.multi_user_customized_name: bool = False
         self.last_output_dir: Path = self.settings.resolved_output_dir()
 
         self._inspect_worker: MediaInspectWorker | None = None
+        self._multi_inspect_worker: MultiClipInspectWorker | None = None
         self._proc_worker: ProcessingWorker | None = None
         self._is_cancelling: bool = False
 
         self.setWindowTitle(self.i18n.t("app_title"))
         if APP_ICON_PATH.is_file():
             self.setWindowIcon(QIcon(str(APP_ICON_PATH)))
-        self.setMinimumSize(820, 560)
-        self.resize(920, 660)
+        self.setMinimumSize(940, 560)
+        self.resize(1020, 680)
 
         self._build_hud()
         self._retranslate_ui()
@@ -533,18 +635,21 @@ class KlipTaktWindow(QMainWindow):
 
         self.btn_mode_rough = QPushButton()
         self.btn_mode_rough.setObjectName("ModeTab")
+        self.btn_mode_rough.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_mode_rough.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mode_rough.clicked.connect(lambda: self._switch_mode("rough_cut"))
         seg_lay.addWidget(self.btn_mode_rough)
 
         self.btn_mode_ai_edit = QPushButton()
         self.btn_mode_ai_edit.setObjectName("ModeTab")
+        self.btn_mode_ai_edit.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_mode_ai_edit.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mode_ai_edit.clicked.connect(lambda: self._switch_mode("ai_edit"))
         seg_lay.addWidget(self.btn_mode_ai_edit)
 
         self.btn_mode_shorts = QPushButton()
         self.btn_mode_shorts.setObjectName("ModeTab")
+        self.btn_mode_shorts.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_mode_shorts.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mode_shorts.clicked.connect(lambda: self._switch_mode("shorts"))
         seg_lay.addWidget(self.btn_mode_shorts)
@@ -562,18 +667,21 @@ class KlipTaktWindow(QMainWindow):
         right_bar.setSpacing(8)
         self.btn_lang_badge = QPushButton()
         self.btn_lang_badge.setObjectName("LangBadgePill")
+        self.btn_lang_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_lang_badge.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_lang_badge.clicked.connect(self._open_settings)
         right_bar.addWidget(self.btn_lang_badge)
 
         self.btn_ai_status = QPushButton()
         self.btn_ai_status.setObjectName("AiStatusPill")
+        self.btn_ai_status.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_ai_status.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ai_status.clicked.connect(self._on_ai_status_clicked)
         right_bar.addWidget(self.btn_ai_status)
 
         self.btn_settings = QPushButton("⚙")
         self.btn_settings.setObjectName("GearButton")
+        self.btn_settings.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.clicked.connect(self._open_settings)
         right_bar.addWidget(self.btn_settings)
@@ -605,7 +713,8 @@ class KlipTaktWindow(QMainWindow):
         self.drop_zone.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.drop_zone.setMinimumHeight(148)
         self.drop_zone.clicked_empty.connect(self._browse_video)
-        self.drop_zone.file_dropped.connect(self._load_video_path)
+        self.drop_zone.file_dropped.connect(self._on_single_file_dropped)
+        self.drop_zone.files_dropped.connect(self._on_multiple_files_dropped)
 
         dz_lay = QVBoxLayout(self.drop_zone)
         dz_lay.setContentsMargins(18, 16, 18, 16)
@@ -704,6 +813,76 @@ class KlipTaktWindow(QMainWindow):
         lp_lay.addWidget(audio_strip)
 
         self.center_stack.addWidget(loaded_page)
+
+        # Page 2: Compact Multi-Clip Vlog Summary Card
+        multi_page = QWidget()
+        multi_page.setStyleSheet("background: transparent;")
+        mp_lay = QVBoxLayout(multi_page)
+        mp_lay.setContentsMargins(0, 0, 0, 0)
+        mp_lay.setSpacing(10)
+
+        mp_top = QHBoxLayout()
+        mp_top.setSpacing(12)
+
+        mp_icon = QLabel("🎞")
+        mp_icon.setFixedSize(48, 48)
+        mp_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mp_icon.setStyleSheet(
+            "background-color: rgba(14, 165, 233, 0.14); "
+            "border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 10px; font-size: 22px;"
+        )
+        mp_top.addWidget(mp_icon)
+
+        mp_info = QVBoxLayout()
+        mp_info.setSpacing(4)
+        self.lbl_multi_summary = QLabel()
+        self.lbl_multi_summary.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #F8FAFC;")
+        self.lbl_multi_summary.setWordWrap(False)
+        self.lbl_multi_summary.setMinimumWidth(0)
+        self.lbl_multi_summary.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        mp_info.addWidget(self.lbl_multi_summary)
+
+        mp_badge_row = QHBoxLayout()
+        mp_badge_row.setSpacing(8)
+        self.lbl_multi_mixed_badge = QLabel()
+        self.lbl_multi_mixed_badge.setObjectName("SoonBadge")
+        self.lbl_multi_mixed_badge.setVisible(False)
+        mp_badge_row.addWidget(self.lbl_multi_mixed_badge)
+        mp_badge_row.addStretch(1)
+        mp_info.addLayout(mp_badge_row)
+        mp_top.addLayout(mp_info, 1)
+
+        self.btn_multi_clear = QPushButton("×")
+        self.btn_multi_clear.setObjectName("RemoveFileBtn")
+        self.btn_multi_clear.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_multi_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_multi_clear.clicked.connect(self._clear_multi_clips)
+        mp_top.addWidget(self.btn_multi_clear, 0, Qt.AlignmentFlag.AlignTop)
+        mp_lay.addLayout(mp_top)
+
+        mp_actions = QHBoxLayout()
+        mp_actions.setContentsMargins(0, 0, 0, 0)
+        mp_actions.setSpacing(8)
+        mp_actions.addStretch(1)
+
+        self.btn_multi_add = QPushButton()
+        self.btn_multi_add.setObjectName("SecondaryBtn")
+        self.btn_multi_add.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_multi_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_multi_add.clicked.connect(self._browse_add_multi_clips)
+        mp_actions.addWidget(self.btn_multi_add, 0)
+
+        self.btn_multi_order = QPushButton()
+        self.btn_multi_order.setObjectName("AudioMapBtn")
+        self.btn_multi_order.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_multi_order.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_multi_order.clicked.connect(self._open_multiclip_dialog)
+        mp_actions.addWidget(self.btn_multi_order, 0)
+        mp_lay.addLayout(mp_actions)
+
+        self.center_stack.addWidget(multi_page)
         dz_lay.addWidget(self.center_stack)
         mid_lay.addWidget(self.drop_zone)
 
@@ -721,12 +900,36 @@ class KlipTaktWindow(QMainWindow):
 
         self.param_stack = QStackedWidget()
 
-        # Page 0: Rough Cut Parameters
+        # Page 0: Rough Cut Parameters (3-column layout + Multi-Clip-only Silent B-Roll row)
         rough_page = QWidget()
         rough_page.setStyleSheet("background: transparent;")
-        rp_lay = QHBoxLayout(rough_page)
+        rp_root = QVBoxLayout(rough_page)
+        rp_root.setContentsMargins(0, 0, 0, 0)
+        rp_root.setSpacing(10)
+
+        rp_lay = QHBoxLayout()
         rp_lay.setContentsMargins(0, 0, 0, 0)
         rp_lay.setSpacing(10)
+
+        box_r_mode = QFrame()
+        box_r_mode.setObjectName("MiniParamBox")
+        brm_lay = QVBoxLayout(box_r_mode)
+        brm_lay.setContentsMargins(14, 12, 14, 12)
+        brm_lay.setSpacing(8)
+        self.lbl_rough_mode_title = QLabel()
+        self.lbl_rough_mode_title.setObjectName("ParamTitle")
+        brm_lay.addWidget(self.lbl_rough_mode_title)
+        r_mode_grp, self.btns_rough_mode = self._make_seg_group(
+            ("single", "multi"),
+            lambda c: lambda: self._set_rough_mode(c),
+        )
+        brm_lay.addWidget(r_mode_grp)
+        self.lbl_rough_mode_desc = QLabel()
+        self.lbl_rough_mode_desc.setObjectName("ParamDesc")
+        self.lbl_rough_mode_desc.setWordWrap(True)
+        brm_lay.addWidget(self.lbl_rough_mode_desc)
+        brm_lay.addStretch(1)
+        rp_lay.addWidget(box_r_mode, 1)
 
         box_r_prof = QFrame()
         box_r_prof.setObjectName("MiniParamBox")
@@ -767,6 +970,39 @@ class KlipTaktWindow(QMainWindow):
         bre_lay.addWidget(self.lbl_rough_editor_desc)
         bre_lay.addStretch(1)
         rp_lay.addWidget(box_r_ed, 1)
+        rp_root.addLayout(rp_lay)
+
+        # Multi-Clip-only Silent B-Roll Protection Strip (hidden in Single Video mode)
+        self.box_rough_broll = QFrame()
+        self.box_rough_broll.setObjectName("MiniParamBox")
+        brb_lay = QVBoxLayout(self.box_rough_broll)
+        brb_lay.setContentsMargins(14, 10, 14, 10)
+        brb_lay.setSpacing(6)
+
+        brb_top = QHBoxLayout()
+        brb_top.setContentsMargins(0, 0, 0, 0)
+        brb_top.setSpacing(12)
+
+        self.lbl_rough_broll_title = QLabel()
+        self.lbl_rough_broll_title.setObjectName("ParamTitle")
+        self.lbl_rough_broll_title.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
+        brb_top.addWidget(self.lbl_rough_broll_title)
+
+        r_broll_grp, self.btns_rough_broll = self._make_seg_group(
+            ("keep_short", "disable_short", "skip"),
+            lambda c: lambda: self._set_multiclip_broll_mode(c),
+        )
+        brb_top.addWidget(r_broll_grp, 1)
+        brb_lay.addLayout(brb_top)
+
+        self.lbl_rough_broll_desc = QLabel()
+        self.lbl_rough_broll_desc.setObjectName("ParamDesc")
+        self.lbl_rough_broll_desc.setWordWrap(True)
+        brb_lay.addWidget(self.lbl_rough_broll_desc)
+        self.box_rough_broll.setVisible(False)
+        rp_root.addWidget(self.box_rough_broll)
 
         self.param_stack.addWidget(rough_page)
 
@@ -904,7 +1140,11 @@ class KlipTaktWindow(QMainWindow):
         # Page 2: Shorts Parameters
         shorts_page = QWidget()
         shorts_page.setStyleSheet("background: transparent;")
-        sp_lay = QHBoxLayout(shorts_page)
+        sp_root = QVBoxLayout(shorts_page)
+        sp_root.setContentsMargins(0, 0, 0, 0)
+        sp_root.setSpacing(10)
+
+        sp_lay = QHBoxLayout()
         sp_lay.setContentsMargins(0, 0, 0, 0)
         sp_lay.setSpacing(10)
 
@@ -999,6 +1239,40 @@ class KlipTaktWindow(QMainWindow):
         bso_lay.addWidget(self.lbl_shorts_output_desc)
         bso_lay.addStretch(1)
         sp_lay.addWidget(box_s_out, 1)
+        sp_root.addLayout(sp_lay)
+
+        # Story-only strict Max Clips ceiling bar (3 | 5 | 8) + single-line finished video tip
+        self.box_shorts_max_clips = QFrame()
+        self.box_shorts_max_clips.setObjectName("MiniParamBox")
+        bsm_lay = QHBoxLayout(self.box_shorts_max_clips)
+        bsm_lay.setContentsMargins(14, 9, 14, 9)
+        bsm_lay.setSpacing(12)
+
+        self.lbl_shorts_max_clips_title = QLabel()
+        self.lbl_shorts_max_clips_title.setObjectName("ParamTitle")
+        self.lbl_shorts_max_clips_title.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
+        bsm_lay.addWidget(self.lbl_shorts_max_clips_title)
+
+        s_max_grp, self.btns_shorts_max_clips = self._make_seg_group(
+            ("3", "5", "8"),
+            lambda c: lambda: self._set_shorts_max_clips(int(c)),
+        )
+        s_max_grp.setFixedWidth(156)
+        bsm_lay.addWidget(s_max_grp)
+
+        self.lbl_shorts_max_clips_desc = QLabel()
+        self.lbl_shorts_max_clips_desc.setObjectName("ParamDesc")
+        self.lbl_shorts_max_clips_desc.setWordWrap(True)
+        bsm_lay.addWidget(self.lbl_shorts_max_clips_desc, 1)
+        sp_root.addWidget(self.box_shorts_max_clips)
+
+        self.lbl_shorts_story_tip = QLabel()
+        self.lbl_shorts_story_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_shorts_story_tip.setWordWrap(True)
+        self.lbl_shorts_story_tip.setStyleSheet("font-size: 11.5px; color: #7DD3FC;")
+        sp_root.addWidget(self.lbl_shorts_story_tip)
 
         self.param_stack.addWidget(shorts_page)
 
@@ -1118,16 +1392,27 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_audio_strip_title.setText(self.i18n.t("audio_strip_title"))
         self.btn_track_summary.setText(self.i18n.t("btn_map_audio_tracks"))
         self.btn_track_summary.setToolTip(self.i18n.t("track_summary_tooltip"))
+        self.lbl_multi_mixed_badge.setText(self.i18n.t("multiclip_mixed_format_badge"))
+        self.btn_multi_add.setText(self.i18n.t("multiclip_btn_add_clips"))
+        self.btn_multi_order.setText(self.i18n.t("multiclip_btn_order_format"))
+        self.btn_multi_clear.setToolTip(self.i18n.t("remove_file_tooltip"))
 
         # Rough Cut params
+        self.lbl_rough_mode_title.setText(self.i18n.t("rough_param_mode_title"))
+        self.btns_rough_mode["single"].setText(self.i18n.t("rough_mode_single"))
+        self.btns_rough_mode["multi"].setText(self.i18n.t("rough_mode_multi"))
         self.lbl_rough_profile_title.setText(self.i18n.t("rough_param_profile_title"))
         self.btns_rough_profile["tight"].setText(self.i18n.t("profile_tight"))
         self.btns_rough_profile["balanced"].setText(self.i18n.t("profile_balanced"))
-        self.btns_rough_profile["relaxed"].setText(self.i18n.t("profile_relaxed"))
+        self.btns_rough_profile["relaxed"].setText(self.i18n.t("rough_profile_short_relaxed"))
         self.lbl_rough_editor_title.setText(self.i18n.t("rough_param_editor_title"))
         self.btns_rough_editor["davinci"].setText("DaVinci")
         self.btns_rough_editor["premiere"].setText("Premiere")
         self.btns_rough_editor["both"].setText(self.i18n.t("rough_editor_short_both"))
+        self.lbl_rough_broll_title.setText(self.i18n.t("multiclip_param_broll_title"))
+        self.btns_rough_broll["keep_short"].setText(self.i18n.t("multiclip_broll_keep_short"))
+        self.btns_rough_broll["disable_short"].setText(self.i18n.t("multiclip_broll_disable_short"))
+        self.btns_rough_broll["skip"].setText(self.i18n.t("multiclip_broll_skip"))
 
         # AI Edit params
         self.lbl_ai_agg_title.setText(self.i18n.t("ai_param_agg_title"))
@@ -1170,6 +1455,11 @@ class KlipTaktWindow(QMainWindow):
             self.i18n.t("game_profile_short_war_thunder")
         )
         self.lbl_shorts_output_title.setText(self.i18n.t("shorts_param_output_title"))
+        self.lbl_shorts_max_clips_title.setText(self.i18n.t("shorts_param_max_clips_title"))
+        for k_max in ("3", "5", "8"):
+            self.btns_shorts_max_clips[k_max].setText(k_max)
+        self.lbl_shorts_max_clips_desc.setText(self.i18n.t("shorts_max_clips_desc"))
+        self.lbl_shorts_story_tip.setText(self.i18n.t("shorts_story_finished_video_tip"))
         self.combo_shorts_output.blockSignals(True)
         self.combo_shorts_output.clear()
         for code in (
@@ -1233,6 +1523,7 @@ class KlipTaktWindow(QMainWindow):
             self.lbl_param_eyebrow.setText(self.i18n.t("section_shorts_params"))
 
         self._refresh_all_param_cards()
+        self._sync_media_card_page()
         self._refresh_lang_badge()
         self._refresh_ai_status_badge()
         self._refresh_bottom_info_line()
@@ -1268,6 +1559,15 @@ class KlipTaktWindow(QMainWindow):
 
     def _refresh_all_param_cards(self) -> None:
         # Rough Cut
+        r_mode = normalize_rough_mode(self.rough_mode)
+        self._set_seg_active(self.btns_rough_mode, r_mode)
+        self.lbl_rough_mode_desc.setText(self.i18n.t(f"rough_mode_desc_{r_mode}"))
+        self.box_rough_broll.setVisible(r_mode == "multi")
+
+        r_broll = normalize_multiclip_broll_mode(self.settings.multiclip_broll_mode)
+        self._set_seg_active(self.btns_rough_broll, r_broll)
+        self.lbl_rough_broll_desc.setText(self.i18n.t(f"multiclip_broll_desc_{r_broll}"))
+
         r_prof = (
             self.settings.cut_profile
             if self.settings.cut_profile in ("tight", "balanced", "relaxed")
@@ -1313,6 +1613,12 @@ class KlipTaktWindow(QMainWindow):
 
         mid_mode = resolve_shorts_middle_card_mode(s_style)
         self.shorts_mid_stack.setCurrentIndex(1 if mid_mode == "game_profile" else 0)
+        is_story = s_style == "story"
+        self.box_shorts_max_clips.setVisible(is_story)
+        self.lbl_shorts_story_tip.setVisible(is_story)
+
+        s_max = normalize_shorts_max_clips(self.settings.shorts_max_clips)
+        self._set_seg_active(self.btns_shorts_max_clips, str(s_max))
 
         s_frame = (
             self.settings.framing_mode
@@ -1398,14 +1704,18 @@ class KlipTaktWindow(QMainWindow):
                 "balanced": self.i18n.t("profile_balanced"),
                 "relaxed": self.i18n.t("profile_relaxed"),
             }
+            info_key = "info_multi_rough_cut" if self.rough_mode == "multi" else "info_rough_cut"
             self.lbl_bottom_info.setText(
                 self.i18n.t(
-                    "info_rough_cut",
+                    info_key,
                     editor=ed_map.get(self.settings.editor_format, "DaVinci"),
                     profile=prof_map.get(self.settings.cut_profile, ""),
                 )
             )
         elif self.active_mode == "shorts":
+            if self.current_video is None and self.multi_clips:
+                self.lbl_bottom_info.setText(self.i18n.t("info_single_only_tab_hint"))
+                return
             if self.settings.shorts_style == "montage":
                 self.lbl_bottom_info.setText(self.i18n.t("info_shorts_montage"))
                 return
@@ -1418,6 +1728,9 @@ class KlipTaktWindow(QMainWindow):
                 eng_txt = self.i18n.t("engine_short_fast")
             self.lbl_bottom_info.setText(self.i18n.t("info_shorts", engine=eng_txt))
         elif self.active_mode == "ai_edit":
+            if self.current_video is None and self.multi_clips:
+                self.lbl_bottom_info.setText(self.i18n.t("info_single_only_tab_hint"))
+                return
             if not self._has_valid_ai_edit_llm():
                 self.lbl_bottom_info.setText(self.i18n.t("info_ai_edit_needs_llm"))
                 return
@@ -1455,9 +1768,79 @@ class KlipTaktWindow(QMainWindow):
     # Video Loading & In-Place Audio Track Inspection
     # ------------------------------------------------------------------
 
+    def _sync_media_card_page(self) -> None:
+        is_multi_rough = self.active_mode == "rough_cut" and self.rough_mode == "multi"
+        if is_multi_rough:
+            self.lbl_drop_title.setText(self.i18n.t("drop_title_multi"))
+            self.lbl_drop_sub.setText(self.i18n.t("drop_subtitle_multi"))
+            is_probing = (
+                self._multi_inspect_worker is not None and self._multi_inspect_worker.isRunning()
+            )
+            if self.multi_clips or is_probing:
+                self.drop_zone.set_has_file(True)
+                self.center_stack.setCurrentIndex(2)
+                if self.multi_clips and not is_probing:
+                    self._refresh_multi_summary_card()
+            else:
+                self.drop_zone.set_has_file(False)
+                self.center_stack.setCurrentIndex(0)
+        else:
+            self.lbl_drop_title.setText(self.i18n.t("drop_title"))
+            self.lbl_drop_sub.setText(self.i18n.t("drop_subtitle"))
+            if self.current_video is not None:
+                self.drop_zone.set_has_file(True)
+                self.center_stack.setCurrentIndex(1)
+            else:
+                self.drop_zone.set_has_file(False)
+                self.center_stack.setCurrentIndex(0)
+
+    def _refresh_multi_summary_card(self) -> None:
+        total_dur = sum(c.duration_sec for c in self.multi_clips)
+        proj_display = self.multi_project_name or suggest_multiclip_project_name(
+            [c.path for c in self.multi_clips]
+        )
+        full_text = self.i18n.t(
+            "multiclip_summary_fmt",
+            project=proj_display,
+            count=len(self.multi_clips),
+            duration=format_hh_mm_ss(total_dur),
+            width=self.multi_timeline_width,
+            height=self.multi_timeline_height,
+            fps=_format_fps_label(self.multi_timeline_fps),
+        )
+        self.lbl_multi_summary.setToolTip(full_text)
+        avail_w = self.lbl_multi_summary.width()
+        if avail_w > 60:
+            elided = self.lbl_multi_summary.fontMetrics().elidedText(
+                full_text, Qt.TextElideMode.ElideRight, avail_w
+            )
+            self.lbl_multi_summary.setText(elided)
+        else:
+            self.lbl_multi_summary.setText(full_text)
+        unique_res = {(c.width, c.height) for c in self.multi_clips}
+        unique_fps = {round(c.fps, 2) for c in self.multi_clips}
+        self.lbl_multi_mixed_badge.setVisible(len(unique_res) > 1 or len(unique_fps) > 1)
+        self.btn_multi_order.setEnabled(len(self.multi_clips) >= 1)
+
     def _browse_video(self) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
             return
+        if self.active_mode == "rough_cut" and self.rough_mode == "multi":
+            files, _ = QFileDialog.getOpenFileNames(
+                self,
+                self.i18n.t("dialog_select_videos_multi"),
+                "",
+                self.i18n.t("dialog_video_filter"),
+            )
+            valid = [
+                Path(f).resolve()
+                for f in files
+                if Path(f).is_file() and Path(f).suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+            ]
+            if valid:
+                self._load_multi_video_paths(valid, append=False)
+            return
+
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             self.i18n.t("dialog_select_video"),
@@ -1466,6 +1849,157 @@ class KlipTaktWindow(QMainWindow):
         )
         if file_path:
             self._load_video_path(file_path)
+
+    def _browse_add_multi_clips(self) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            self.i18n.t("dialog_select_videos_multi"),
+            "",
+            self.i18n.t("dialog_video_filter"),
+        )
+        valid = [
+            Path(f).resolve()
+            for f in files
+            if Path(f).is_file() and Path(f).suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+        ]
+        if valid:
+            self._load_multi_video_paths(valid, append=True)
+
+    def _on_single_file_dropped(self, raw_path: str) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        if self.active_mode == "rough_cut" and self.rough_mode == "multi":
+            self._load_multi_video_paths([Path(raw_path).resolve()], append=bool(self.multi_clips))
+            return
+        self._load_video_path(raw_path)
+
+    def _on_multiple_files_dropped(self, raw_paths: list[str]) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        valid = [
+            Path(p).resolve()
+            for p in raw_paths
+            if Path(p).is_file() and Path(p).suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+        ]
+        if not valid:
+            return
+        if self.active_mode == "rough_cut":
+            self.rough_mode = resolve_drop_mode_transition(self.rough_mode, len(valid))
+            self._refresh_all_param_cards()
+            self._refresh_bottom_info_line()
+            self._load_multi_video_paths(valid, append=False)
+        else:
+            self._load_video_path(str(valid[0]))
+
+    def _load_multi_video_paths(self, paths: list[Path], append: bool = False) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        if not append:
+            self.multi_clips = []
+            self.multi_user_customized_format = False
+            self.multi_project_name = ""
+            self.multi_user_customized_name = False
+        self.lbl_multi_summary.setText(self.i18n.t("probing_multiclip", count=len(paths)))
+        self.lbl_multi_mixed_badge.setVisible(False)
+        self.btn_multi_order.setEnabled(False)
+        self.drop_zone.set_has_file(True)
+        self.center_stack.setCurrentIndex(2)
+        self.bottom_stack.setCurrentIndex(0)
+
+        auto_open = (not append) and len(paths) >= 2 and (not self.settings.hide_multiclip_order_tip)
+        self._multi_inspect_worker = MultiClipInspectWorker(
+            paths, append=append, auto_open=auto_open
+        )
+        self._multi_inspect_worker.inspected.connect(self._on_multi_clips_inspected)
+        self._multi_inspect_worker.failed.connect(self._on_multi_inspect_failed)
+        self._multi_inspect_worker.start()
+
+    def _on_multi_clips_inspected(
+        self, metas: list[Any], append: bool, auto_open: bool
+    ) -> None:
+        if append:
+            existing = {str(c.path) for c in self.multi_clips}
+            for cm in metas:
+                if str(cm.path) not in existing:
+                    self.multi_clips.append(cm)
+                    existing.add(str(cm.path))
+        else:
+            self.multi_clips = list(metas)
+
+        w, h, fps = resolve_multiclip_timeline_format(
+            clips=self.multi_clips,
+            current_width=self.multi_timeline_width,
+            current_height=self.multi_timeline_height,
+            current_fps=self.multi_timeline_fps,
+            user_customized=self.multi_user_customized_format,
+        )
+        self.multi_timeline_width = w
+        self.multi_timeline_height = h
+        self.multi_timeline_fps = fps
+        if not self.multi_user_customized_name:
+            self.multi_project_name = suggest_multiclip_project_name(
+                [c.path for c in self.multi_clips]
+            )
+
+        self._sync_media_card_page()
+        if auto_open and len(self.multi_clips) >= 2 and not self.settings.hide_multiclip_order_tip:
+            self._open_multiclip_dialog()
+
+    def _on_multi_inspect_failed(self, err: str) -> None:
+        self._sync_media_card_page()
+        QMessageBox.warning(self, self.i18n.t("error_title"), err)
+
+    def _open_multiclip_dialog(self) -> None:
+        if not self.multi_clips or (self._proc_worker is not None and self._proc_worker.isRunning()):
+            return
+        dlg = MultiClipOrderDialog(
+            clips=self.multi_clips,
+            timeline_width=self.multi_timeline_width,
+            timeline_height=self.multi_timeline_height,
+            timeline_fps=self.multi_timeline_fps,
+            user_customized_format=self.multi_user_customized_format,
+            settings=self.settings,
+            i18n=self.i18n,
+            project_name=self.multi_project_name,
+            user_customized_name=self.multi_user_customized_name,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.multi_clips = list(dlg.clips)
+            self.multi_timeline_width = dlg.timeline_width
+            self.multi_timeline_height = dlg.timeline_height
+            self.multi_timeline_fps = dlg.timeline_fps
+            self.multi_user_customized_format = dlg.user_customized_format
+            self.multi_project_name = dlg.project_name
+            self.multi_user_customized_name = dlg.user_customized_name
+            self._sync_media_card_page()
+            if self.bottom_stack.currentIndex() == 2:
+                self.bottom_stack.setCurrentIndex(0)
+
+    def _clear_multi_clips(self) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        self.multi_clips = []
+        self.multi_user_customized_format = False
+        self.multi_project_name = ""
+        self.multi_user_customized_name = False
+        self._sync_media_card_page()
+        self.bottom_stack.setCurrentIndex(0)
+
+    def _set_rough_mode(self, code: str) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        normalized = normalize_rough_mode(code)
+        if normalized == self.rough_mode:
+            return
+        self.rough_mode = normalized
+        self._refresh_all_param_cards()
+        self._sync_media_card_page()
+        self._refresh_bottom_info_line()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
 
     def _load_video_path(self, raw_path: str) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
@@ -1601,6 +2135,19 @@ class KlipTaktWindow(QMainWindow):
         if self.bottom_stack.currentIndex() == 2:
             self.bottom_stack.setCurrentIndex(0)
 
+    def _set_multiclip_broll_mode(self, code: str) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        if code not in ("keep_short", "disable_short", "skip"):
+            return
+        normalized = normalize_multiclip_broll_mode(code)
+        if normalized != normalize_multiclip_broll_mode(self.settings.multiclip_broll_mode):
+            self.settings.multiclip_broll_mode = normalized
+            self.settings.save()
+        self._refresh_all_param_cards()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
+
     def _set_editor_format(self, code: str) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
             return
@@ -1638,6 +2185,17 @@ class KlipTaktWindow(QMainWindow):
             return
         if code != self.settings.framing_mode:
             self.settings.framing_mode = code
+            self.settings.save()
+        self._refresh_all_param_cards()
+        if self.bottom_stack.currentIndex() == 2:
+            self.bottom_stack.setCurrentIndex(0)
+
+    def _set_shorts_max_clips(self, count: int) -> None:
+        if self._proc_worker is not None and self._proc_worker.isRunning():
+            return
+        normalized = normalize_shorts_max_clips(count)
+        if normalized != normalize_shorts_max_clips(self.settings.shorts_max_clips):
+            self.settings.shorts_max_clips = normalized
             self.settings.save()
         self._refresh_all_param_cards()
         if self.bottom_stack.currentIndex() == 2:
@@ -1731,6 +2289,45 @@ class KlipTaktWindow(QMainWindow):
                 self.bottom_stack.setCurrentIndex(0)
 
     def _start_processing(self) -> None:
+        if self.active_mode == "rough_cut" and self.rough_mode == "multi":
+            if not self.multi_clips:
+                QMessageBox.warning(
+                    self,
+                    self.i18n.t("error_title"),
+                    self.i18n.t("error_no_video"),
+                )
+                return
+            self._is_cancelling = False
+            self.btn_cancel.setEnabled(True)
+            self.progress_bar.setValue(2)
+            self.lbl_progress_status.setText(self.i18n.t("status_extracting_audio"))
+            self.bottom_stack.setCurrentIndex(1)
+            self._set_controls_locked(True)
+
+            first_path = self.multi_clips[0].path
+            clip_paths = [c.path for c in self.multi_clips]
+            eff_project_name = sanitize_project_name(
+                self.multi_project_name,
+                fallback=suggest_multiclip_project_name(clip_paths),
+            )
+            self._proc_worker = ProcessingWorker(
+                mode="multi_rough_cut",
+                video_path=first_path,
+                settings=self.settings,
+                txt_labels=self.i18n.txt_labels(),
+                multi_clip_paths=clip_paths,
+                timeline_width=self.multi_timeline_width,
+                timeline_height=self.multi_timeline_height,
+                timeline_fps=self.multi_timeline_fps,
+                project_name=eff_project_name,
+            )
+            self._proc_worker.progress.connect(self._on_worker_progress)
+            self._proc_worker.completed.connect(self._on_worker_completed)
+            self._proc_worker.cancelled.connect(self._on_worker_cancelled)
+            self._proc_worker.failed.connect(self._on_worker_failed)
+            self._proc_worker.start()
+            return
+
         if self.current_video is None or not self.current_video.is_file():
             QMessageBox.warning(
                 self,
@@ -1799,6 +2396,9 @@ class KlipTaktWindow(QMainWindow):
         self.btn_ai_status.setEnabled(not locked)
         self.btn_settings.setEnabled(not locked)
         self.btn_remove_file.setEnabled(not locked)
+        self.btn_multi_clear.setEnabled(not locked)
+        self.btn_multi_add.setEnabled(not locked)
+        self.btn_multi_order.setEnabled((not locked) and len(self.multi_clips) >= 1)
         self.btn_track_summary.setEnabled((not locked) and len(self.current_tracks) >= 1)
         self.param_stack.setEnabled(not locked)
         self.box_ai_action_placeholder.setEnabled(False)
@@ -1808,7 +2408,15 @@ class KlipTaktWindow(QMainWindow):
             return
         self.progress_bar.setValue(max(0, min(100, pct)))
         msg = self.i18n.t(status_key, **params)
-        self.lbl_progress_status.setText(f"{msg}  ({pct}%)")
+        if "clip_index" in params and "total_clips" in params:
+            prefix = self.i18n.t(
+                "multiclip_progress_prefix",
+                current=params["clip_index"],
+                total=params["total_clips"],
+            )
+            self.lbl_progress_status.setText(f"{prefix} — {msg}  ({pct}%)")
+        else:
+            self.lbl_progress_status.setText(f"{msg}  ({pct}%)")
 
     def _on_worker_completed(self, mode: str, result: dict[str, Any]) -> None:
         self._is_cancelling = False
@@ -1826,6 +2434,21 @@ class KlipTaktWindow(QMainWindow):
                     saved=result["saved"],
                 )
             )
+        elif mode == "multi_rough_cut":
+            summary = self.i18n.t(
+                "done_multi_rough_cut",
+                kept=result["kept_clips"],
+                total=result["total_clips"],
+                raw_min=result["raw_min"],
+                cut_min=result["cut_min"],
+                saved=result["saved"],
+            )
+            skipped = list(result.get("skipped_clips") or [])
+            if skipped:
+                summary += "\n" + self.i18n.t(
+                    "done_multi_rough_cut_skipped", skipped=len(skipped)
+                )
+            self.lbl_done_summary.setText(summary)
         elif mode == "shorts":
             count = int(result.get("count", 0))
             if count <= 0:
@@ -1891,10 +2514,17 @@ class KlipTaktWindow(QMainWindow):
         self.bottom_stack.setCurrentIndex(0)
         QMessageBox.critical(self, self.i18n.t("error_title"), err_msg)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.multi_clips and self.center_stack.currentIndex() == 2:
+            self._refresh_multi_summary_card()
+
     def closeEvent(self, event) -> None:
         if self._proc_worker is not None and self._proc_worker.isRunning():
             self._proc_worker.request_cancel()
             self._proc_worker.wait(2500)
+        if self._multi_inspect_worker is not None and self._multi_inspect_worker.isRunning():
+            self._multi_inspect_worker.wait(1500)
         super().closeEvent(event)
 
     def _open_output_folder(self) -> None:
@@ -1943,7 +2573,7 @@ def main() -> int:
             import ctypes
 
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "Ozi2635.KlipTakt.Desktop.1.3"
+                "Ozi2635.KlipTakt.Desktop.1.4"
             )
         except Exception:
             pass

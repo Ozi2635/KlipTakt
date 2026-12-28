@@ -5,6 +5,7 @@ Can be executed directly from CLI scripts, tests, or wrapped inside a thin Qt QT
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 from pathlib import Path
 import tempfile
 from typing import Any, Callable
@@ -16,6 +17,12 @@ from core.cancellation import (
     check_cancelled,
     get_active_controller,
     set_active_controller,
+)
+from core.logging_utils import append_diag_log
+from core.media_info import (
+    parse_rational_fps,
+    sanitize_project_name,
+    suggest_multiclip_project_name,
 )
 from core.rough_cut import analyze_video_for_rough_cut, build_rough_cut_plan
 from core.ai_edit import (
@@ -54,6 +61,11 @@ from core.transcriber import (
     format_hh_mm_ss,
     load_wav_as_numpy,
     transcribe_in_subprocess,
+)
+from exporters import (
+    MultiClipTimelineEntry,
+    export_multiclip_davinci_fcpxml,
+    export_multiclip_premiere_xml,
 )
 from exporters.davinci_fcpxml import export_davinci_fcpxml
 from exporters.premiere_xml import export_premiere_xml
@@ -115,6 +127,7 @@ class ShortsConfig:
     secondary_speech_track: int | None = None
     model_name: str = "large-v3"
     video_encoder: str = "auto"  # "auto" | "cpu"
+    max_clips: int = 5
 
 
 def _emit(
@@ -217,6 +230,456 @@ def run_rough_cut_pipeline(
             "raw_min": f"{summary['ham_sure_dk']:.1f}",
             "cut_min": f"{summary['kaba_kurgu_sure_dk']:.1f}",
             "saved": f"{summary['kazanc_yuzde']:.0f}",
+            "files": created_files,
+            "output_files": output_files,
+            "output_dir": str(out_dir),
+        }
+    finally:
+        if controller is not None:
+            set_active_controller(prev_ctrl)
+
+
+logger = logging.getLogger(__name__)
+
+VALID_BROLL_MODES: tuple[str, ...] = ("keep_short", "disable_short", "skip")
+DEFAULT_BROLL_MODE: str = "keep_short"
+DEFAULT_BROLL_MAX_DURATION_SEC: float = 30.0
+
+
+def normalize_broll_mode(mode: str | None) -> str:
+    """Normalize Multi-Clip silent B-Roll mode to ('keep_short', 'disable_short', 'skip')."""
+    clean = str(mode or "").strip().lower()
+    if clean == "keep_full":
+        return "keep_short"
+    return clean if clean in VALID_BROLL_MODES else DEFAULT_BROLL_MODE
+
+
+@dataclass(frozen=True)
+class SilentBrollDecision:
+    """Pure decision output of apply_silent_broll_policy for a single Multi-Clip source clip."""
+
+    action: str  # "aroll_untouched" | "broll_kept_active" | "broll_kept_disabled" | "skipped_long_silent" | "skipped_policy"
+    segments: list[dict[str, Any]]
+    is_broll: bool
+    reason: str = ""
+
+
+@dataclass
+class MultiClipRoughCutConfig:
+    clip_paths: list[Path] = field(default_factory=list)
+    output_dir: Path = Path("output")
+    project_name: str = ""
+    timeline_width: int | None = None
+    timeline_height: int | None = None
+    timeline_fps: float | int | str | tuple[int, int] | None = None
+    speech_lang: str = "auto"
+    hardware: str = "auto"
+    editor_format: str = "davinci"  # "davinci" | "premiere" | "both"
+    cut_profile: str = "relaxed"
+    use_custom_cut: bool = False
+    custom_pad_start: float = 0.65
+    custom_pad_end: float = 0.75
+    custom_max_silence: float = 5.5
+    custom_merge_gap: float = 5.5
+    custom_action_pre: float = 10.0
+    custom_action_post: float = 7.5
+    custom_control_max: float = 90.0
+    initial_prompt: str = ""
+    mic_track: int | None = None
+    game_track: int | None = None
+    secondary_speech_track: int | None = None
+    model_name: str = "large-v3"
+    use_cache: bool = True
+    broll_mode: str = DEFAULT_BROLL_MODE  # "keep_short" | "disable_short" | "skip"
+    broll_max_duration_sec: float = DEFAULT_BROLL_MAX_DURATION_SEC
+    empty_clip_policy: str | None = None  # optional legacy override
+
+
+def _is_silent_fallback_only(segments: list[dict[str, Any]]) -> bool:
+    if len(segments) != 1:
+        return False
+    seg = segments[0]
+    return (
+        int(seg.get("kelime_sayisi", 0)) == 0
+        and int(seg.get("aksiyon_pik_sayisi", 0)) == 0
+        and "No speech or action peaks detected" in str(seg.get("sebep", ""))
+    )
+
+
+def apply_silent_broll_policy(
+    kept_segments: list[dict[str, Any]],
+    clip_duration_sec: float,
+    broll_mode: str = DEFAULT_BROLL_MODE,
+    broll_max_duration_sec: float = DEFAULT_BROLL_MAX_DURATION_SEC,
+    audio_present: bool = True,
+    clip_name: str = "",
+) -> SilentBrollDecision:
+    """Apply Multi-Clip silent / video-only B-Roll protection policy deterministically:
+    - Never touches A-Roll clips that already contain >= 1 real speech/action segment.
+    - For 0-segment or video-only (`audio_present=False`) clips:
+      * `keep_short` (default): keeps `[0.0, clip_duration]` active if `<= broll_max_duration_sec` (30s), skips if longer.
+      * `disable_short`: keeps `[0.0, clip_duration]` with `disabled=True` if `<= broll_max_duration_sec`, skips if longer.
+      * `skip`: skips all silent/video-only clips.
+    """
+    real_segments = (
+        []
+        if (not audio_present or not kept_segments or _is_silent_fallback_only(kept_segments))
+        else list(kept_segments)
+    )
+    if real_segments:
+        return SilentBrollDecision(
+            action="aroll_untouched",
+            segments=real_segments,
+            is_broll=False,
+        )
+
+    eff_mode = normalize_broll_mode(broll_mode)
+    dur = round(max(0.0, float(clip_duration_sec)), 3)
+    max_dur = max(0.1, float(broll_max_duration_sec))
+
+    if dur <= 0.0:
+        return SilentBrollDecision(
+            action="skipped_policy",
+            segments=[],
+            is_broll=False,
+            reason=f"zero_duration ({clip_name})",
+        )
+
+    if eff_mode == "skip":
+        return SilentBrollDecision(
+            action="skipped_policy",
+            segments=[],
+            is_broll=False,
+            reason=f"silent_skipped ({dur:.1f}s)",
+        )
+
+    if dur > max_dur + 1e-6:
+        return SilentBrollDecision(
+            action="skipped_long_silent",
+            segments=[],
+            is_broll=False,
+            reason=f"silent_exceeds_max ({dur:.1f}s > {max_dur:.1f}s)",
+        )
+
+    is_disabled = eff_mode == "disable_short"
+    src_kind = "video-only" if not audio_present else "silent"
+    note = (
+        f"Silent B-Roll ({src_kind}, {dur:.1f}s <= {max_dur:.0f}s) [Disabled]"
+        if is_disabled
+        else f"Silent B-Roll ({src_kind}, {dur:.1f}s <= {max_dur:.0f}s)"
+    )
+    broll_seg: dict[str, Any] = {
+        "klip_no": 1,
+        "start_sec": 0.0,
+        "end_sec": dur,
+        "sure_sn": dur,
+        "etiket": "B-Roll",
+        "sebep": note,
+        "kelime_sayisi": 0,
+        "aksiyon_pik_sayisi": 0,
+        "disabled": is_disabled,
+        "drop_reason": f"Silent B-Roll ({dur:.1f}s)" if is_disabled else "",
+    }
+    return SilentBrollDecision(
+        action="broll_kept_disabled" if is_disabled else "broll_kept_active",
+        segments=[broll_seg],
+        is_broll=True,
+        reason=note,
+    )
+
+
+def run_multi_clip_rough_cut_pipeline(
+    config: MultiClipRoughCutConfig,
+    controller: ProcessController | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Process an ordered list of clips with per-clip Whisper/analysis caching and export
+    all kept segments onto a single unified DaVinci FCPXML and/or Premiere XML timeline.
+    """
+    prev_ctrl = get_active_controller()
+    if controller is not None:
+        set_active_controller(controller)
+    try:
+        eff_ctrl = controller if controller is not None else prev_ctrl
+        check_cancelled("multi_rough_cut", eff_ctrl)
+
+        clip_paths = [Path(p) for p in (config.clip_paths or [])]
+        total_clips = len(clip_paths)
+        out_dir = Path(config.output_dir).resolve()
+
+        if total_clips == 0:
+            return {
+                "total_clips": 0,
+                "processed_clips": 0,
+                "kept_clips": 0,
+                "skipped_clips": [],
+                "clips": 0,
+                "segment_count": 0,
+                "raw_duration_sec": 0.0,
+                "cut_duration_sec": 0.0,
+                "raw_min": "0.0",
+                "cut_min": "0.0",
+                "saved": "0",
+                "files": [],
+                "output_files": [],
+                "output_dir": str(out_dir),
+            }
+
+        custom_params: dict[str, float] | None = None
+        if config.use_custom_cut:
+            custom_params = {
+                "pad_start": config.custom_pad_start,
+                "pad_end": config.custom_pad_end,
+                "max_silence": config.custom_max_silence,
+                "merge_gap": config.custom_merge_gap,
+                "action_pre": config.custom_action_pre,
+                "action_post": config.custom_action_post,
+                "control_max_duration": config.custom_control_max,
+            }
+
+        status_map = {
+            "extracting_audio": "status_extracting_audio",
+            "analyzing_peaks": "status_analyzing_peaks",
+            "transcribing": "status_transcribing",
+            "cache_hit": "status_cache_hit",
+        }
+
+        eff_broll_mode = (
+            normalize_broll_mode(config.empty_clip_policy)
+            if config.empty_clip_policy is not None
+            else normalize_broll_mode(config.broll_mode)
+        )
+        eff_broll_max_sec = max(0.1, float(config.broll_max_duration_sec))
+
+        kept_entries: list[MultiClipTimelineEntry] = []
+        skipped_clips: list[str] = []
+        skipped_long_silent_clips: list[str] = []
+        broll_active_count = 0
+        broll_active_sec = 0.0
+        broll_disabled_count = 0
+        broll_disabled_sec = 0.0
+        first_video_info: dict[str, Any] | None = None
+        raw_duration_sec = 0.0
+        cut_duration_sec = 0.0
+        segment_count = 0
+
+        for idx, clip_path in enumerate(clip_paths, start=1):
+            check_cancelled("multi_rough_cut", eff_ctrl)
+            base_pct = int(round(((idx - 1) / total_clips) * 84))
+            span_pct = 84.0 / total_clips
+
+            def _on_clip_stage(
+                ratio: float,
+                stage_key: str,
+                _idx: int = idx,
+                _name: str = clip_path.name,
+                _base: int = base_pct,
+                _span: float = span_pct,
+            ) -> None:
+                pct = min(85, _base + int(round(ratio * _span)))
+                _emit(
+                    progress_callback,
+                    pct,
+                    status_map.get(stage_key, "status_transcribing"),
+                    {
+                        "clip_index": _idx,
+                        "total_clips": total_clips,
+                        "current": _idx,
+                        "total": total_clips,
+                        "clip_name": _name,
+                    },
+                )
+
+            _, analysis_data = analyze_video_for_rough_cut(
+                video_path=clip_path,
+                mic_track=config.mic_track,
+                game_track=config.game_track,
+                secondary_speech_track=config.secondary_speech_track,
+                language=config.speech_lang,
+                model_name=config.model_name,
+                device=config.hardware,
+                initial_prompt=config.initial_prompt,
+                use_cache=config.use_cache,
+                progress_callback=_on_clip_stage,
+            )
+            check_cancelled("multi_rough_cut", eff_ctrl)
+
+            v_info = dict(analysis_data.get("video_bilgisi") or {})
+            if first_video_info is None:
+                first_video_info = v_info
+            clip_dur = float(v_info.get("sure_sn") or 0.0)
+            raw_duration_sec += clip_dur
+
+            plan_path = build_plan_cache_path(clip_path, "rough", cache_dir=CACHE_DIR)
+            plan = build_rough_cut_plan(
+                analysis_data=analysis_data,
+                output_plan_path=plan_path,
+                profile_key=config.cut_profile,
+                custom_params=custom_params,
+            )
+            check_cancelled("multi_rough_cut", eff_ctrl)
+
+            raw_segs = list(plan.get("klipler") or [])
+            ses_info = dict(analysis_data.get("ses_kanallari") or {})
+            kanallar = list(ses_info.get("kanallar") or [])
+            audio_present = bool(ses_info.get("audio_present", len(kanallar) > 0)) and len(kanallar) > 0
+
+            broll_decision = apply_silent_broll_policy(
+                kept_segments=raw_segs,
+                clip_duration_sec=clip_dur,
+                broll_mode=eff_broll_mode,
+                broll_max_duration_sec=eff_broll_max_sec,
+                audio_present=audio_present,
+                clip_name=clip_path.name,
+            )
+
+            if not broll_decision.segments:
+                skipped_clips.append(clip_path.name)
+                if broll_decision.action == "skipped_long_silent":
+                    skipped_long_silent_clips.append(clip_path.name)
+                    skip_msg = (
+                        f"multiclip_broll_skip_long file={clip_path.name} "
+                        f"duration_sec={clip_dur:.2f} max_sec={eff_broll_max_sec:.1f}"
+                    )
+                    logger.info(skip_msg)
+                    append_diag_log(skip_msg)
+                continue
+
+            active_segs = broll_decision.segments
+            if broll_decision.action == "broll_kept_active":
+                broll_active_count += 1
+                broll_active_sec += clip_dur
+            elif broll_decision.action == "broll_kept_disabled":
+                broll_disabled_count += 1
+                broll_disabled_sec += clip_dur
+
+            src_fps_num = int(v_info.get("fps_num") or 0)
+            src_fps_den = int(v_info.get("fps_den") or 0)
+            if src_fps_num <= 0 or src_fps_den <= 0:
+                src_fps_num, src_fps_den, _ = parse_rational_fps(v_info.get("fps", 60.0))
+
+            first_ch = int(kanallar[0].get("channels", 2)) if kanallar else 2
+            first_sr = int(kanallar[0].get("sample_rate", 48000)) if kanallar else 48000
+
+            kept_entries.append(
+                MultiClipTimelineEntry(
+                    video_path=clip_path,
+                    segments=active_segs,
+                    width=int(v_info.get("genislik") or 1920),
+                    height=int(v_info.get("yukseklik") or 1080),
+                    fps_num=src_fps_num,
+                    fps_den=src_fps_den,
+                    duration_sec=clip_dur if clip_dur > 0 else None,
+                    audio_track_count=len(kanallar) if audio_present else 0,
+                    audio_channels=first_ch,
+                    audio_rate=first_sr,
+                    audio_info={
+                        "mikrofon_kanal_no": ses_info.get("mikrofon_kanal_no", 1),
+                        "oyun_kanal_no": ses_info.get("oyun_kanal_no", 1),
+                        "ikincil_konusma_kanal_no": ses_info.get("ikincil_konusma_kanal_no"),
+                        "miks_kanal_no": ses_info.get("miks_kanal_no"),
+                    },
+                )
+            )
+            for s in active_segs:
+                cut_duration_sec += max(0.0, float(s["end_sec"]) - float(s["start_sec"]))
+            segment_count += len(active_segs)
+
+        check_cancelled("multi_rough_cut_export", eff_ctrl)
+
+        created_files: list[str] = []
+        output_files: list[str] = []
+
+        if kept_entries:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            f_info = first_video_info or {}
+            tl_w = int(config.timeline_width or f_info.get("genislik") or 1920)
+            tl_h = int(config.timeline_height or f_info.get("yukseklik") or 1080)
+            if config.timeline_fps is not None:
+                tl_fps: Any = config.timeline_fps
+            elif f_info.get("fps_num") and f_info.get("fps_den"):
+                tl_fps = (int(f_info["fps_num"]), int(f_info["fps_den"]))
+            else:
+                tl_fps = float(f_info.get("fps") or 60.0)
+
+            fallback_name = suggest_multiclip_project_name(clip_paths)
+            stem = sanitize_project_name(config.project_name, fallback=fallback_name)
+            fmt = config.editor_format
+
+            _emit(
+                progress_callback,
+                90,
+                "status_exporting_xml",
+                {"clip_index": total_clips, "total_clips": total_clips},
+            )
+            if fmt in {"davinci", "both"}:
+                check_cancelled("multi_rough_cut_export", eff_ctrl)
+                fcpxml_written, _ = export_multiclip_davinci_fcpxml(
+                    clip_entries=kept_entries,
+                    output_fcpxml_path=out_dir / f"{stem}_davinci.fcpxml",
+                    timeline_width=tl_w,
+                    timeline_height=tl_h,
+                    timeline_fps=tl_fps,
+                    project_name=stem,
+                    reuse_wav=True,
+                    protect_overwrite=True,
+                )
+                created_files.append(fcpxml_written.name)
+                output_files.append(str(fcpxml_written))
+
+            if fmt in {"premiere", "both"}:
+                check_cancelled("multi_rough_cut_export", eff_ctrl)
+                xml_written, _ = export_multiclip_premiere_xml(
+                    clip_entries=kept_entries,
+                    output_xml_path=out_dir / f"{stem}_premiere.xml",
+                    timeline_width=tl_w,
+                    timeline_height=tl_h,
+                    timeline_fps=tl_fps,
+                    project_name=stem,
+                    reuse_wav=True,
+                    protect_overwrite=True,
+                )
+                created_files.append(xml_written.name)
+                output_files.append(str(xml_written))
+
+        _emit(
+            progress_callback,
+            100,
+            "status_exporting_xml",
+            {"clip_index": total_clips, "total_clips": total_clips},
+        )
+        broll_summary_msg = (
+            f"multiclip_broll_summary mode={eff_broll_mode} max_sec={eff_broll_max_sec:.1f} "
+            f"active_kept={broll_active_count} active_sec={broll_active_sec:.2f} "
+            f"disabled_kept={broll_disabled_count} disabled_sec={broll_disabled_sec:.2f} "
+            f"skipped_long_silent={len(skipped_long_silent_clips)}"
+        )
+        logger.info(broll_summary_msg)
+        append_diag_log(broll_summary_msg)
+
+        saved_pct = (
+            max(0.0, ((raw_duration_sec - cut_duration_sec) / raw_duration_sec) * 100.0)
+            if raw_duration_sec > 0.0
+            else 0.0
+        )
+        return {
+            "total_clips": total_clips,
+            "processed_clips": total_clips,
+            "kept_clips": len(kept_entries),
+            "skipped_clips": skipped_clips,
+            "skipped_long_silent_clips": skipped_long_silent_clips,
+            "broll_mode": eff_broll_mode,
+            "broll_active_count": broll_active_count,
+            "broll_active_sec": round(broll_active_sec, 3),
+            "broll_disabled_count": broll_disabled_count,
+            "broll_disabled_sec": round(broll_disabled_sec, 3),
+            "clips": segment_count,
+            "segment_count": segment_count,
+            "raw_duration_sec": round(raw_duration_sec, 3),
+            "cut_duration_sec": round(cut_duration_sec, 3),
+            "raw_min": f"{raw_duration_sec / 60.0:.1f}",
+            "cut_min": f"{cut_duration_sec / 60.0:.1f}",
+            "saved": f"{saved_pct:.0f}",
             "files": created_files,
             "output_files": output_files,
             "output_dir": str(out_dir),
@@ -513,6 +976,7 @@ def run_shorts_pipeline(
                         action_energy=action_energy,
                         min_duration=35,
                         max_duration=50,
+                        max_clips=config.max_clips,
                     )
                 elif engine == "ollama":
                     clips = select_clips_ollama(
@@ -521,6 +985,7 @@ def run_shorts_pipeline(
                         base_url=config.ollama_url,
                         min_duration=35,
                         max_duration=50,
+                        max_clips=config.max_clips,
                         progress_callback=lambda r: _emit(
                             progress_callback,
                             58 + int(round(r * 16)),
@@ -536,6 +1001,7 @@ def run_shorts_pipeline(
                         model_name=config.gemini_model,
                         min_duration=35,
                         max_duration=50,
+                        max_clips=config.max_clips,
                         progress_callback=lambda r: _emit(
                             progress_callback,
                             58 + int(round(r * 16)),
@@ -550,6 +1016,7 @@ def run_shorts_pipeline(
                         action_energy=action_energy,
                         min_duration=35,
                         max_duration=50,
+                        max_clips=config.max_clips,
                     )
 
                 check_cancelled("shorts_select", eff_ctrl)
@@ -766,7 +1233,10 @@ def run_ai_edit_pipeline(
 
         check_cancelled("ai_edit", eff_ctrl)
         _emit(progress_callback, 58, "status_ai_selecting")
-        blocks = build_ai_edit_blocks(analysis_data)
+        blocks = build_ai_edit_blocks(
+            analysis_data,
+            aggressiveness=config.aggressiveness,
+        )
         spoken_lang = str((analysis_data.get("transkript") or {}).get("dil") or config.speech_lang)
 
         selection = run_ai_block_selection(

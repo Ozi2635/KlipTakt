@@ -10,15 +10,23 @@ import pytest
 
 import core.logging_utils as log_utils
 from core.shorts_ai import (
+    DEFAULT_MAX_SHORTS_CLIPS,
+    DEFAULT_MIN_SHORT_SCORE,
+    OLLAMA_CLIP_JSON_SCHEMA,
+    SYSTEM_INSTRUCTION_MULTILINGUAL,
     SelectedShortClip,
     _parse_raw_clip_items,
+    normalize_candidate_score,
     parse_timestamp_to_seconds,
     select_clips_fast_no_ai,
     select_clips_gemini,
     select_clips_ollama,
+    select_top_shorts,
     snap_clip_to_sentence_boundaries,
+    snap_to_sentence_boundaries,
+    trim_or_reject_outro_clip,
 )
-from core.transcriber import TranscriptResult, TranscriptSegment, WordTimestamp
+from core.transcriber import TranscriptResult, TranscriptSegment, WordTimestamp, format_hh_mm_ss
 
 
 def test_parse_timestamp_to_seconds() -> None:
@@ -377,3 +385,407 @@ def test_custom_ollama_url_used_by_shorts_and_wizard(tmp_path: Path) -> None:
         run_shorts_pipeline(tmp_path / "v.mp4", cfg)
 
     assert mock_sel.call_args.kwargs["base_url"] == custom_url
+
+
+def test_sentence_boundary_snapping_midword_start_and_midsentence_end(tmp_path: Path) -> None:
+    """1. Deterministic sentence boundary snapping + MP4/ASS/FCPXML sync + conservative outro trim."""
+    from core.shorts_montage import build_short_nle_plan
+    from core.shorts_render import render_short_video
+    from core.subtitle_gen import generate_ass_subtitles
+
+    # Sentence 1: 0.50..7.80 ("Önceki konuyu kapattık.")
+    # Sentence 2: 8.50..14.00 ("Şimdi çok kritik bir noktaya değinelim.")
+    # Sentence 3: 14.60..43.50 ("Bu motor yüksek irtifada rakiplerinden hızlı tırmanıyor.")
+    # Sentence 4: 44.20..51.40 ("Böyle bir avantajı doğru kullanırsanız maçı çevirirsiniz.")
+    # Sentence 5: 52.10..70.00 ("Sonraki uzun cümle burada devam ediyor.")
+    words = [
+        WordTimestamp("Önceki", 0.50, 2.00),
+        WordTimestamp("konuyu", 2.10, 5.00),
+        WordTimestamp("kapattık.", 5.10, 7.80),
+        WordTimestamp("Şimdi", 8.50, 9.00),
+        WordTimestamp("çok", 9.05, 9.55),
+        WordTimestamp("kritik", 9.60, 11.80),
+        WordTimestamp("değinelim.", 11.90, 14.00),
+        WordTimestamp("Bu", 14.60, 15.10),
+        WordTimestamp("motor", 15.20, 30.00),
+        WordTimestamp("tırmanıyor.", 30.10, 43.50),
+        WordTimestamp("Böyle", 44.20, 44.80),
+        WordTimestamp("bir", 44.85, 45.20),
+        WordTimestamp("avantajı", 45.30, 47.60),
+        WordTimestamp("kullanırsanız", 47.70, 49.60),
+        WordTimestamp("çevirirsiniz.", 49.70, 51.40),
+        WordTimestamp("Sonraki", 52.10, 53.00),
+        WordTimestamp("uzun", 53.10, 62.00),
+        WordTimestamp("ediyor.", 62.10, 70.00),
+    ]
+    tr = TranscriptResult(
+        "flight.mp4",
+        75.0,
+        "tr",
+        0.99,
+        "large-v3",
+        "cpu",
+        [TranscriptSegment(1, 0.5, 70.0, "text", words)],
+    )
+
+    # Raw AI timestamp starts mid-word ("çok" @ 9.30s) and ends mid-sentence ("avantajı" @ 46.50s)
+    s_snap, e_snap = snap_to_sentence_boundaries(tr, start_sec=9.30, end_sec=46.50)
+    # Pulled back to Sentence 2 start ("Şimdi" @ 8.50 - 0.13 = 8.37s, safely > 7.80s)
+    assert s_snap == pytest.approx(8.37, abs=0.05)
+    assert s_snap > 7.80
+    # Extended forward 4.9s to Sentence 4 completion ("çevirirsiniz." @ 51.40 + 0.18 = 51.58s, < 52.10s)
+    assert e_snap == pytest.approx(51.58, abs=0.05)
+    assert e_snap < 52.10
+    assert (e_snap - s_snap) <= 58.5
+
+    # When extending forward would breach max_dur (58.5s), pull back to previous completed sentence end
+    s_cap, e_cap = snap_to_sentence_boundaries(tr, start_sec=0.50, end_sec=56.00, max_dur=55.0)
+    assert s_cap == pytest.approx(0.37, abs=0.05)
+    # Extending to 70.0s exceeds max_dur=55.0 -> pulls back to "çevirirsiniz." (51.40 + 0.18 = 51.58s)
+    assert e_cap == pytest.approx(51.58, abs=0.05)
+    assert (e_cap - s_cap) <= 55.5
+
+    # Verify MP4 (-ss/-t), ASS subtitles, and DaVinci FCPXML plan all share exact snapped (s_snap, e_snap)
+    snapped_clip = SelectedShortClip(
+        "00:00:08", "00:00:51", s_snap, e_snap, "Title", "#shorts", "Reason", score=8.8
+    )
+    ass_file = tmp_path / "sub.ass"
+    generate_ass_subtitles(tr, snapped_clip.start_sec, snapped_clip.end_sec, ass_file)
+    ass_txt = ass_file.read_text(encoding="utf-8-sig")
+    assert "Şimdi" in ass_txt and "çevirirsiniz." in ass_txt
+    assert "kapattık." not in ass_txt and "Sonraki" not in ass_txt
+
+    nle_plan = build_short_nle_plan(tmp_path / "flight.mp4", snapped_clip, {"kanallar": []})
+    assert nle_plan["klipler"][0]["start_sec"] == pytest.approx(s_snap)
+    assert nle_plan["klipler"][0]["end_sec"] == pytest.approx(e_snap)
+
+    captured_cmd: list[str] = []
+
+    def _fake_ff(cmd, work_dir, label, cwd=None, timeout_sec=1800):
+        captured_cmd.extend(cmd)
+        (work_dir / "out_final.mp4").write_bytes(b"mp4")
+
+    src_mp4 = tmp_path / "flight.mp4"
+    src_mp4.write_bytes(b"v")
+    with (
+        mock.patch("core.shorts_render.ensure_ffmpeg_in_path", return_value=("ffmpeg", "ffprobe")),
+        mock.patch("core.shorts_render._run_ffmpeg_safe", side_effect=_fake_ff),
+    ):
+        render_short_video(
+            source_video=src_mp4,
+            clip=snapped_clip,
+            ass_subtitle_path=ass_file,
+            output_mp4_path=tmp_path / "out.mp4",
+            burn_subtitles=False,
+            audio_stream_indices=[0],
+        )
+    ss_val = float(captured_cmd[captured_cmd.index("-ss") + 1])
+    t_val = float(captured_cmd[captured_cmd.index("-t") + 1])
+    assert ss_val == pytest.approx(s_snap, abs=1e-3)
+    assert t_val == pytest.approx(e_snap - s_snap, abs=1e-3)
+
+    # Conservative outro trim: strips attached trailing farewell/subscribe sentence while keeping main story
+    outro_words = [
+        WordTimestamp("Harika", 100.0, 101.0),
+        WordTimestamp("manevrayla", 101.1, 124.0),
+        WordTimestamp("kazandık!", 124.1, 126.0),
+        WordTimestamp("İzlediğiniz", 126.8, 127.4),
+        WordTimestamp("için", 127.5, 127.8),
+        WordTimestamp("teşekkürler,", 127.9, 128.8),
+        WordTimestamp("abone", 128.9, 129.3),
+        WordTimestamp("olun.", 129.4, 130.2),
+    ]
+    outro_tr = TranscriptResult(
+        "end.mp4",
+        131.0,
+        "tr",
+        0.99,
+        "large-v3",
+        "cpu",
+        [TranscriptSegment(1, 100.0, 130.2, "x", outro_words)],
+    )
+    clip_with_outro = SelectedShortClip("00:01:40", "00:02:10", 99.9, 130.4, "T", "D", "R", score=8.4)
+    trimmed = trim_or_reject_outro_clip(clip_with_outro, outro_tr)
+    assert trimmed is not None
+    assert trimmed.end_sec == pytest.approx(126.18, abs=0.05)
+
+
+def test_select_top_shorts_strict_quality_bar_and_no_quota_padding() -> None:
+    """2. Strict quality threshold (>= 7.0) + strict max_clips ceiling (zero quota-padding)."""
+    assert DEFAULT_MAX_SHORTS_CLIPS == 5
+    assert DEFAULT_MIN_SHORT_SCORE == 7.0
+    assert normalize_candidate_score(85) == 8.5
+    assert normalize_candidate_score(6.4) == 6.4
+
+    # Case A: max_clips=8, 6 candidates total, ONLY 2 score >= 7.0 -> returns exactly 2 (never pads to 8!)
+    sparse_pool = [
+        SelectedShortClip("00:01:00", "00:01:40", 60.0, 100.0, "Filler 1", "D", "R", score=5.2),
+        SelectedShortClip("00:03:00", "00:03:42", 180.0, 222.0, "Good B", "D", "R", score=7.4),
+        SelectedShortClip("00:05:00", "00:05:40", 300.0, 340.0, "Filler 2", "D", "R", score=6.9),
+        SelectedShortClip("00:08:00", "00:08:44", 480.0, 524.0, "Best A", "D", "R", score=9.3),
+        SelectedShortClip("00:11:00", "00:11:40", 660.0, 700.0, "Outro", "D", "R", score=3.5),
+        SelectedShortClip("00:14:00", "00:14:40", 840.0, 880.0, "Meh", "D", "R", score=6.8),
+    ]
+    top_two = select_top_shorts(sparse_pool, max_clips=8, min_score=7.0)
+    assert len(top_two) == 2
+    assert [c.title for c in top_two] == ["Best A", "Good B"]
+    assert [c.score for c in top_two] == [9.3, 7.4]
+
+    # Case B: 15 non-overlapping candidates all >= 7.0 with max_clips=8 -> returns top 8 sorted best-first
+    dense_pool = [
+        SelectedShortClip(
+            format_hh_mm_ss(i * 100.0),
+            format_hh_mm_ss(i * 100.0 + 40.0),
+            i * 100.0,
+            i * 100.0 + 40.0,
+            f"Clip_{i:02d}",
+            "D",
+            "R",
+            score=round(7.0 + (i * 0.2), 2),
+        )
+        for i in range(15)
+    ]
+    top_eight = select_top_shorts(dense_pool, max_clips=8, min_score=7.0)
+    assert len(top_eight) == 8
+    scores = [c.score for c in top_eight]
+    assert scores == sorted(scores, reverse=True)
+    assert top_eight[0].title == "Clip_14"  # _shorts_01 gets the highest-scored candidate (9.8)
+    assert top_eight[-1].title == "Clip_07"  # 8th highest (8.4)
+
+
+def test_select_top_shorts_overlap_dedup_and_zero_candidates_clean(tmp_path: Path) -> None:
+    """3. Overlap deduplication (>40% keeps higher score) & clean 0-clip completion when all < 7.0."""
+    from core.pipeline import ShortsConfig, run_shorts_pipeline
+
+    # Overlapping candidates from 1-min sliding window overlap: [240..282] (score 7.6) vs [250..292] (score 9.1)
+    # Overlap = 32s / 42s = 76% > 40% -> keeps only score 9.1
+    c_low = SelectedShortClip("00:04:00", "00:04:42", 240.0, 282.0, "Win1", "D", "R", score=7.6)
+    c_high = SelectedShortClip("00:04:10", "00:04:52", 250.0, 292.0, "Win2", "D", "R", score=9.1)
+    c_distinct = SelectedShortClip("00:10:00", "00:10:40", 600.0, 640.0, "Win3", "D", "R", score=8.0)
+
+    deduped = select_top_shorts([c_low, c_high, c_distinct], max_clips=5, min_score=7.0)
+    assert [c.title for c in deduped] == ["Win2", "Win3"]
+
+    # All candidates below threshold -> empty list (no crash)
+    below_bar = [
+        SelectedShortClip("00:01:00", "00:01:40", 60.0, 100.0, "Low1", "D", "R", score=6.5),
+        SelectedShortClip("00:03:00", "00:03:40", 180.0, 220.0, "Low2", "D", "R", score=4.0),
+    ]
+    assert select_top_shorts(below_bar, max_clips=5, min_score=7.0) == []
+
+    # Ollama returning only low-score (< 7.0) or empty clips must NOT pad via fast fallback!
+    words = [WordTimestamp("Merhaba", 0.0, 1.0), WordTimestamp("dünya.", 1.1, 42.0)]
+    tr = TranscriptResult("v.mp4", 60.0, "tr", 0.99, "large-v3", "cpu", [TranscriptSegment(1, 0.0, 42.0, "x", words)])
+
+    def _fake_ollama_resp(req, timeout=240):
+        cm = mock.MagicMock()
+        body = {
+            "message": {
+                "content": json.dumps(
+                    {
+                        "clips": [
+                            {
+                                "start": "00:00:00",
+                                "end": "00:00:40",
+                                "score": 5.5,
+                                "title": "Weak",
+                                "description": "#shorts",
+                                "reason": "Weak",
+                            }
+                        ]
+                    }
+                )
+            }
+        }
+        cm.read.return_value = json.dumps(body).encode("utf-8")
+        cm.__enter__.return_value = cm
+        cm.__exit__.return_value = False
+        return cm
+
+    fallback_reasons: list[str] = []
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_path / "klipTakt.log"),
+        mock.patch("urllib.request.urlopen", side_effect=_fake_ollama_resp),
+    ):
+        empty_res = select_clips_ollama(
+            tr,
+            max_clips=5,
+            min_score=7.0,
+            on_fallback=fallback_reasons.append,
+        )
+    assert empty_res == []
+    assert fallback_reasons == []  # No false fallback when Ollama responded validly!
+
+    # Pipeline finishes cleanly with count == 0
+    fake_probe = {
+        "video": {"sure_sn": 60.0, "genislik": 1920, "yukseklik": 1080},
+        "ses_akislari": [{"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000}],
+    }
+    fake_tracks = {
+        "mikrofon_indeks": 0,
+        "mikrofon_kanal_no": 1,
+        "oyun_indeks": 0,
+        "oyun_kanal_no": 1,
+        "ikincil_konusma_indeks": None,
+        "ikincil_konusma_kanal_no": None,
+        "miks_indeks": None,
+        "miks_kanal_no": None,
+        "kanallar": fake_probe["ses_akislari"],
+    }
+    with (
+        mock.patch("core.pipeline.probe_media", return_value=fake_probe),
+        mock.patch("core.pipeline.detect_audio_tracks", return_value=fake_tracks),
+        mock.patch("core.pipeline.build_transcript_cache_path", return_value=tmp_path / "none.json"),
+        mock.patch("core.pipeline.extract_16k_mono_wav"),
+        mock.patch("core.pipeline.transcribe_in_subprocess", return_value=tr),
+        mock.patch("core.pipeline.select_clips_ollama", return_value=[]),
+    ):
+        pipe_res = run_shorts_pipeline(
+            tmp_path / "v.mp4",
+            ShortsConfig(output_dir=tmp_path / "out", shorts_engine="ollama", max_clips=5),
+        )
+    assert pipe_res["count"] == 0
+
+
+def test_shorts_max_clips_ui_payload_and_hardened_prompt_rules(tmp_path: Path) -> None:
+    """4. Prompt negative/no-quota rules + max_clips (default 5, selectable 3/5/8) UI->backend propagation."""
+    from core.pipeline import ShortsConfig, run_shorts_pipeline
+    from ui import UserSettings, normalize_shorts_max_clips
+
+    # Prompt & schema assertions
+    assert "Aracımız böyleydi" in SYSTEM_INSTRUCTION_MULTILINGUAL
+    assert "Ne çekelim, çok tıkandım" in SYSTEM_INSTRUCTION_MULTILINGUAL
+    assert "abone olun" in SYSTEM_INSTRUCTION_MULTILINGUAL
+    assert "NO QUOTA PADDING" in SYSTEM_INSTRUCTION_MULTILINGUAL
+    assert '{"clips": []}' in SYSTEM_INSTRUCTION_MULTILINGUAL
+    assert "score" in OLLAMA_CLIP_JSON_SCHEMA["properties"]["clips"]["items"]["properties"]
+    assert "score" in OLLAMA_CLIP_JSON_SCHEMA["properties"]["clips"]["items"]["required"]
+
+    # Default max_clips == 5 and normalization of 3 / 5 / 8
+    assert UserSettings().shorts_max_clips == 5
+    assert ShortsConfig(output_dir=tmp_path).max_clips == 5
+    assert normalize_shorts_max_clips(3) == 3
+    assert normalize_shorts_max_clips(5) == 5
+    assert normalize_shorts_max_clips(8) == 8
+    assert normalize_shorts_max_clips(99) == 5
+
+    # Verify Ollama window prompt contains NO fixed clip count quota and allows empty []
+    tr = TranscriptResult(
+        "long.mp4",
+        300.0,
+        "tr",
+        0.99,
+        "large-v3",
+        "cpu",
+        [TranscriptSegment(1, 10.0, 52.0, "Harika bir anlatim kesiti burada basliyor.", [WordTimestamp("Harika", 10.0, 51.0)])],
+    )
+    sent_payloads: list[dict] = []
+
+    def _capture_urlopen(req, timeout=240):
+        sent_payloads.append(json.loads(req.data.decode("utf-8")))
+        cm = mock.MagicMock()
+        cm.read.return_value = json.dumps({"message": {"content": '{"clips": []}'}}).encode("utf-8")
+        cm.__enter__.return_value = cm
+        cm.__exit__.return_value = False
+        return cm
+
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_path / "klipTakt.log"),
+        mock.patch("urllib.request.urlopen", side_effect=_capture_urlopen),
+    ):
+        select_clips_ollama(tr, max_clips=8)
+
+    assert len(sent_payloads) == 1
+    user_msg = sent_payloads[0]["messages"][1]["content"]
+    assert "NO QUOTA RULE" in user_msg
+    assert '{"clips": []}' in user_msg
+
+    # Verify run_shorts_pipeline forwards max_clips=3 and max_clips=8 to the active engine
+    fake_probe = {
+        "video": {"sure_sn": 120.0, "genislik": 1920, "yukseklik": 1080},
+        "ses_akislari": [{"akis_indeksi": 0, "kanal_no": 1, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000}],
+    }
+    fake_tracks = {
+        "mikrofon_indeks": 0,
+        "mikrofon_kanal_no": 1,
+        "oyun_indeks": 0,
+        "oyun_kanal_no": 1,
+        "ikincil_konusma_indeks": None,
+        "ikincil_konusma_kanal_no": None,
+        "miks_indeks": None,
+        "miks_kanal_no": None,
+        "kanallar": fake_probe["ses_akislari"],
+    }
+    for chosen_max in (3, 5, 8):
+        with (
+            mock.patch("core.pipeline.probe_media", return_value=fake_probe),
+            mock.patch("core.pipeline.detect_audio_tracks", return_value=fake_tracks),
+            mock.patch("core.pipeline.build_transcript_cache_path", return_value=tmp_path / "none.json"),
+            mock.patch("core.pipeline.extract_16k_mono_wav"),
+            mock.patch("core.pipeline.transcribe_in_subprocess", return_value=tr),
+            mock.patch("core.pipeline.select_clips_ollama", return_value=[]) as mock_ol,
+        ):
+            run_shorts_pipeline(
+                tmp_path / "v.mp4",
+                ShortsConfig(output_dir=tmp_path / "out", shorts_engine="ollama", max_clips=chosen_max),
+            )
+        assert mock_ol.call_args.kwargs["max_clips"] == chosen_max
+
+    # Offscreen Qt UI verification of 3 | 5 | 8 selector and Story/Montage visibility
+    try:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.app import KlipTaktWindow
+    except ImportError:
+        return
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    settings_file = tmp_path / "user_settings.json"
+    with mock.patch("ui.SETTINGS_FILE", settings_file):
+        UserSettings(ui_lang="tr", shorts_style="story", shorts_wizard_completed=True).save()
+        win = KlipTaktWindow()
+        try:
+            win.show()
+            win._switch_mode("shorts")
+            assert win.btns_shorts_max_clips["5"].property("active") == "true"
+            assert win.box_shorts_max_clips.isVisible() is True
+            assert win.lbl_shorts_story_tip.isVisible() is True
+
+            win._set_shorts_max_clips(8)
+            assert win.settings.shorts_max_clips == 8
+            assert UserSettings.load().shorts_max_clips == 8
+            assert win.btns_shorts_max_clips["8"].property("active") == "true"
+
+            win._set_shorts_max_clips(3)
+            assert win.settings.shorts_max_clips == 3
+            assert win.btns_shorts_max_clips["3"].property("active") == "true"
+
+            # Montage mode hides Story-only Max Clips & finished-video tip cleanly
+            win._set_shorts_style("montage")
+            assert win.box_shorts_max_clips.isVisible() is False
+            assert win.lbl_shorts_story_tip.isVisible() is False
+        finally:
+            win.close()
+
+
+def test_shorts_max_clips_and_tip_locale_keys_all_languages() -> None:
+    """5. Every locale file in locales/*.json contains the new Shorts Story UI keys."""
+    locales_dir = Path(__file__).resolve().parent.parent / "locales"
+    locale_files = sorted(locales_dir.glob("*.json"))
+    assert len(locale_files) >= 5
+
+    required_keys = (
+        "shorts_param_max_clips_title",
+        "shorts_max_clips_desc",
+        "shorts_story_finished_video_tip",
+        "done_shorts_empty",
+    )
+    for lf in locale_files:
+        data = json.loads(lf.read_text(encoding="utf-8"))
+        for key in required_keys:
+            assert key in data and isinstance(data[key], str) and data[key].strip(), (
+                f"Missing or empty key '{key}' in {lf.name}"
+            )

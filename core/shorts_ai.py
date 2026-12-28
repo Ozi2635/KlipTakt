@@ -33,6 +33,33 @@ from core.logging_utils import DIAG_LOG_PATH, append_diag_log
 from core.transcriber import TranscriptResult, WordTimestamp, format_hh_mm_ss
 
 OLLAMA_BASE_URL = "http://localhost:11434"
+DEFAULT_MAX_SHORTS_CLIPS: int = 5
+VALID_MAX_SHORTS_CLIPS: tuple[int, ...] = (3, 5, 8)
+DEFAULT_MIN_SHORT_SCORE: float = 7.0
+
+
+def normalize_max_shorts_clips(value: Any) -> int:
+    """Normalize max_clips ceiling to a positive integer (UI presets: 3, 5, 8; default 5)."""
+    try:
+        iv = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_SHORTS_CLIPS
+    return iv if iv >= 1 else DEFAULT_MAX_SHORTS_CLIPS
+
+
+def normalize_candidate_score(raw_score: Any, default_if_missing: float = 7.5) -> float:
+    """Normalize LLM candidate quality score onto a 0.0-10.0 scale (auto-scales 0-100 responses)."""
+    if raw_score is None or raw_score == "":
+        return float(default_if_missing)
+    try:
+        val = float(raw_score)
+    except (TypeError, ValueError):
+        return 0.0
+    if val < 0.0:
+        return 0.0
+    if val > 10.0:
+        val = val / 10.0 if val <= 100.0 else 10.0
+    return round(min(10.0, val), 3)
 
 
 def normalize_ollama_url(base_url: str | None) -> str:
@@ -45,12 +72,38 @@ def normalize_ollama_url(base_url: str | None) -> str:
     return clean
 _REAL_SENT_END_PUNCT = (".", "?", "!", "。", "？", "！")
 _SENT_END_PUNCT = _REAL_SENT_END_PUNCT + ("…",)
+_INCOMPLETE_WORD_TAILS = ("...", "…", "—", "–", "-")
 _DEPENDENT_START_WORDS = {
     "çünkü", "fakat", "ama", "yani", "ancak", "lakin", "dolayısıyla",
     "because", "but", "however", "so", "therefore", "though", "although",
     "aber", "denn", "jedoch", "weil",
     "но", "потому", "однако", "значит",
 }
+
+# Conservative multilingual outro / farewell / CTA / channel-meta phrase patterns
+_OUTRO_AND_META_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        # Turkish outros, hangar wrap-ups, CTAs, and creator meta-planning
+        r"\b(?:izledi[ğg]iniz\s+i[çc]in\s+te[şs]ekk[üu]r\w*)\b",
+        r"\b(?:bir\s+sonraki\s+videoda\s+g[öo]r[üu][şs]\w*|sonraki\s+videoda\s+g[öo]r[üu][şs]\w*)\b",
+        r"\b(?:videomuzun\s+sonuna\s+geldik|videonun\s+sonuna\s+geldik|bug[üu]nl[üu]k\s+(?:benden\s+)?bu\s+kadar\w*)\b",
+        r"\b(?:arac[ıi]m[ıi]z\s+b[öo]yleydi|u[çc]a[ğg][ıi]m[ıi]z\s+b[öo]yleydi|tank[ıi]m[ıi]z\s+b[öo]yleydi)\b",
+        r"\b(?:kanala\s+abone\s+ol\w*|abone\s+olmay[ıi]\s+(?:ve\s+)?unutma\w*|be[ğg]enip\s+abone\s+ol\w*)\b",
+        r"\b(?:yorumlara\s+yazmay[ıi]\s+unutma\w*|yorumlarda\s+belirt\w*|like\s+atmay[ıi]\s+unutma\w*)\b",
+        r"\b(?:kendinize\s+(?:[çc]ok\s+)?iyi\s+bak[ıi]n\s*,?\s*ho[şs][çc]a\s*kal[ıi]n)\b",
+        r"\b(?:ne\s+[çc]ekelim|s[ıi]radaki\s+videoda\s+ne\s+[çc]ek\w*|[çc]ok\s+t[ıi]kand[ıi]m\s+ne\s+[çc]ek\w*)\b",
+        # English outros, CTAs, and creator meta-planning
+        r"\b(?:thanks?\s+for\s+watching|thank\s+you\s+(?:so\s+much\s+)?for\s+watching)\b",
+        r"\b(?:don'?t\s+forget\s+to\s+(?:like|subscribe)|smash\s+that\s+like\s+button|hit\s+(?:the\s+)?subscribe)\b",
+        r"\b(?:see\s+you\s+(?:guys\s+)?in\s+the\s+next\s+(?:video|one)|that\s+wraps\s+up\s+today'?s\s+video)\b",
+        r"\b(?:what\s+should\s+(?:we|i)\s+(?:record|film)\s+next|running\s+out\s+of\s+video\s+ideas)\b",
+        # German / Russian / Chinese common sign-offs & subscribe CTAs
+        r"\b(?:danke\s+f[üu]rs\s+zuschauen|vergiss\s+nicht\s+zu\s+abonnieren|bis\s+zum\s+n[äa]chsten\s+video)\b",
+        r"(?:спасибо\s+за\s+просмотр|подписывайтесь\s+на\s+канал|до\s+встречи\s+в\s+следующем\s+видео)",
+        r"(?:感谢观看|别忘了点赞关注|记得点赞订阅|我们下期再见)",
+    )
+)
 
 
 def _is_dependent_start_word(text: str) -> bool:
@@ -72,6 +125,7 @@ class SelectedShortClip:
     title: str
     description: str
     reason: str
+    score: float = 7.5
 
     @property
     def duration_sec(self) -> float:
@@ -97,20 +151,31 @@ def parse_timestamp_to_seconds(ts_str: Any) -> float:
 
 
 SYSTEM_INSTRUCTION_MULTILINGUAL = """\
-You are an expert vertical short-form video editor and viral content strategist.
+You are an expert vertical short-form video editor and high-retention Shorts curator.
 You will receive a timestamped transcript of a video (or a 5-minute window of a longer video).
 
 CRITICAL LANGUAGE RULE:
 - Whatever spoken language is used in the video transcript, you MUST generate `title`, `description` (with hashtags), and `reason` strictly in that EXACT SAME spoken language! Never translate them into another language.
 
-Selection Rules:
-1. Find ONLY genuinely engaging, self-contained segments with a strong opening hook in the first 3 seconds, clear development, and a satisfying payoff.
-2. There is NO fixed clip quota: if a window has 0 strong clips, return an empty list; if it has multiple strong non-overlapping clips, return all of them. Never pick filler or cut-off segments.
-3. Every selected clip MUST have a duration between 35 and 50 seconds.
-4. Every clip MUST start at the beginning of a sentence and end cleanly at the completion of a sentence (never cut mid-sentence).
-5. Clips must not overlap with each other.
-6. Return timestamps strictly in "HH:MM:SS" format (e.g. "00:04:12").
-7. If the video contains a sponsor read or advertisement segment and other strong story/topic segments exist, prefer the main content segments over the sponsor read.
+Selection & Quality Rules:
+1. STANDALONE WATCHABILITY (First 2 Seconds): A Shorts viewer who has NEVER watched the full video must immediately understand the context and hook within the first 2 seconds, followed by clear development and a complete payoff.
+2. STRICT NEGATIVE EXCLUSIONS (NEVER SELECT):
+   - NEVER select long-video outros, sign-offs, farewells, or hangar/vehicle/topic closing summaries (e.g. "Aracımız böyleydi...", "Bugünlük bu kadar", "That wraps up the vehicle/video", "Thanks for watching").
+   - NEVER select calls-to-action ("abone olun", "yorumlara yazın", "like atın", "like, comment, and subscribe").
+   - NEVER select channel-internal meta chatter, creator planning, or writer's-block talk (e.g. "Ne çekelim, çok tıkandım", "What video should we make next", stream setup chatter, or sponsor reads).
+3. NO QUOTA PADDING (CRITICAL):
+   - There is NO target number of clips to fill. If this window has NO genuinely strong, standalone-watchable moment (score >= 7.0/10), return an empty list `[]` (`{"clips": []}`).
+   - NEVER pick ordinary commentary, filler, or closing remarks just to return something.
+4. DURATION & SENTENCE BOUNDARIES:
+   - Target clip duration: 35 to 50 seconds (never exceed 58 seconds).
+   - Every clip MUST begin cleanly at the start of a complete sentence and end at the natural completion of a sentence (never cut mid-sentence or mid-thought).
+   - Selected clips must not overlap with each other.
+5. TIMESTAMPS & QUALITY SCORE:
+   - Return `start` and `end` strictly in "HH:MM:SS" format (e.g. "00:04:12").
+   - Assign an honest `score` from 1.0 to 10.0:
+     * 8.5 - 10.0: Exceptional standalone viral hook, dramatic/funny peak, or sharp insight.
+     * 7.0 - 8.4: Strong, self-contained highlight worth publishing as a Short.
+     * < 7.0: Ordinary talk, context-dependent fragment, summary/outro, or filler (do not select).
 """
 
 
@@ -124,6 +189,10 @@ OLLAMA_CLIP_JSON_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "start": {"type": "string", "description": "HH:MM:SS start timestamp"},
                     "end": {"type": "string", "description": "HH:MM:SS end timestamp"},
+                    "score": {
+                        "type": "number",
+                        "description": "Honest standalone Shorts quality score from 1.0 to 10.0 (only >= 7.0 qualifies)",
+                    },
                     "title": {"type": "string", "description": "Catchy title in the video's spoken language"},
                     "description": {
                         "type": "string",
@@ -131,10 +200,10 @@ OLLAMA_CLIP_JSON_SCHEMA: dict[str, Any] = {
                     },
                     "reason": {
                         "type": "string",
-                        "description": "Why this clip works, written in the video's spoken language",
+                        "description": "Why this clip works standalone, written in the video's spoken language",
                     },
                 },
-                "required": ["start", "end", "title", "description", "reason"],
+                "required": ["start", "end", "score", "title", "description", "reason"],
             },
         }
     },
@@ -192,193 +261,312 @@ def _is_sentence_end_word(text: str) -> bool:
     return bool(cleaned) and cleaned.endswith(_SENT_END_PUNCT)
 
 
+def _has_incomplete_word_tail(text: str) -> bool:
+    cleaned = text.strip().rstrip("\"'”’»)]")
+    return bool(cleaned) and cleaned.endswith(_INCOMPLETE_WORD_TAILS)
+
+
 def _is_real_sentence_end_word(text: str) -> bool:
-    """Return True only for a real sentence-ending punctuation mark, excluding ellipses."""
+    """Return True only for a real sentence-ending punctuation mark, excluding ellipses/dashes."""
     cleaned = text.strip().rstrip("\"'”’»)]")
     if not cleaned:
         return False
-    if cleaned.endswith("...") or cleaned.endswith("…"):
+    if cleaned.endswith(_INCOMPLETE_WORD_TAILS):
         return False
     return cleaned.endswith(_REAL_SENT_END_PUNCT)
 
 
-def _flatten_transcript_words(transcript: TranscriptResult) -> list[WordTimestamp]:
-    words: list[WordTimestamp] = []
+@dataclass(frozen=True)
+class _TimedWordToken:
+    word: str
+    start: float
+    end: float
+    is_seg_start: bool = False
+    is_seg_end: bool = False
+
+
+def _extract_timed_tokens(transcript: TranscriptResult) -> list[_TimedWordToken]:
+    tokens: list[_TimedWordToken] = []
     for seg in transcript.segments:
         if seg.words:
-            words.extend(seg.words)
+            n_w = len(seg.words)
+            for idx, w in enumerate(seg.words):
+                txt = str(w.word or "").strip()
+                if not txt:
+                    continue
+                tokens.append(
+                    _TimedWordToken(
+                        word=txt,
+                        start=float(w.start),
+                        end=float(w.end),
+                        is_seg_start=(idx == 0),
+                        is_seg_end=(idx == n_w - 1),
+                    )
+                )
         elif seg.text.strip():
-            words.append(
-                WordTimestamp(
+            tokens.append(
+                _TimedWordToken(
                     word=seg.text.strip(),
                     start=float(seg.start),
                     end=float(seg.end),
-                    probability=0.9,
+                    is_seg_start=True,
+                    is_seg_end=True,
                 )
             )
-    words.sort(key=lambda w: (w.start, w.end))
-    return words
+    tokens.sort(key=lambda t: (t.start, t.end))
+    return tokens
+
+
+def _flatten_transcript_words(transcript: TranscriptResult) -> list[WordTimestamp]:
+    return [
+        WordTimestamp(word=t.word, start=t.start, end=t.end, probability=0.9)
+        for t in _extract_timed_tokens(transcript)
+    ]
+
+
+def snap_to_sentence_boundaries(
+    transcript: TranscriptResult,
+    start_sec: float,
+    end_sec: float,
+    min_dur: float = 22.0,
+    max_dur: float = 58.5,
+    max_lookback_sec: float = 4.2,
+    max_lookahead_sec: float = 5.5,
+    pre_pad_sec: float = 0.13,
+    post_pad_sec: float = 0.18,
+) -> tuple[float, float]:
+    """Deterministically snap raw (start_sec, end_sec) onto clean Whisper word/sentence boundaries:
+    - Start: pulls back up to `max_lookback_sec` (default 4.2s) to the nearest sentence start
+      (., ?, ! or >= 0.45s natural pause / segment break) with 0.10-0.15s clean pre-pad; if
+      pulling back exceeds tolerance, advances to the next full sentence start (never mid-word).
+    - End: if mid-sentence, extends forward up to `max_lookahead_sec` (default 5.5s) to complete
+      the sentence (., ?, ! or >= 0.50s pause) + 0.15-0.25s post-pad without exceeding `max_dur`;
+      if extending would breach `max_dur`, pulls back to the previous completed sentence end.
+    - Guarantees `[0.0, video_duration]` safety and zero syllable bleed across neighbors.
+    """
+    tokens = _extract_timed_tokens(transcript)
+    raw_s = max(0.0, float(start_sec))
+    raw_e = max(raw_s + 0.1, float(end_sec))
+    if not tokens:
+        cap_dur = float(transcript.duration_sec) if float(transcript.duration_sec or 0.0) > 0 else raw_e
+        clamped_s = round(min(raw_s, max(0.0, cap_dur - 0.5)), 3)
+        clamped_e = round(min(cap_dur, max(clamped_s + 0.5, raw_e)), 3)
+        return clamped_s, clamped_e
+
+    total_dur = max(float(transcript.duration_sec or 0.0), float(tokens[-1].end))
+    n_tok = len(tokens)
+    eff_max_dur = min(58.8, max(float(min_dur) + 1.0, float(max_dur)))
+
+    def _is_true_sent_end(idx: int) -> bool:
+        if idx < 0 or idx >= n_tok:
+            return False
+        w_txt = tokens[idx].word
+        if _has_incomplete_word_tail(w_txt):
+            return False
+        if _is_real_sentence_end_word(w_txt):
+            return True
+        if idx == n_tok - 1:
+            return True
+        gap_next = tokens[idx + 1].start - tokens[idx].end
+        if gap_next >= 0.50 and not w_txt.rstrip().endswith((",", ";")):
+            return True
+        if tokens[idx].is_seg_end and gap_next >= 0.35 and not w_txt.rstrip().endswith((",", ";")):
+            return True
+        return False
+
+    def _is_true_sent_start(idx: int) -> bool:
+        if idx <= 0:
+            return True
+        if _is_real_sentence_end_word(tokens[idx - 1].word) or _is_sentence_end_word(tokens[idx - 1].word):
+            return True
+        gap_prev = tokens[idx].start - tokens[idx - 1].end
+        if gap_prev >= 0.45:
+            return True
+        if (
+            tokens[idx].is_seg_start
+            and gap_prev >= 0.32
+            and not tokens[idx - 1].word.rstrip().endswith((",", ";") + _INCOMPLETE_WORD_TAILS)
+        ):
+            return True
+        return False
+
+    # Locate initial token indices (never mid-word: any word overlapping raw_s starts from its beginning)
+    first_idx = next((i for i, t in enumerate(tokens) if t.end > raw_s), 0)
+    last_idx = max(
+        first_idx,
+        next((i for i in range(n_tok - 1, -1, -1) if tokens[i].start < raw_e), first_idx),
+    )
+
+    # ---- 1. START ALIGNMENT ----
+    if not _is_true_sent_start(first_idx):
+        snapped_start: int | None = None
+        cur_w_start = tokens[first_idx].start
+        # (a) Look back up to max_lookback_sec (4.2s) for the true sentence start
+        for k in range(first_idx - 1, -1, -1):
+            if cur_w_start - tokens[k].start > float(max_lookback_sec):
+                break
+            if _is_true_sent_start(k):
+                # Allow pull-back if end can still fit or be trimmed cleanly within eff_max_dur
+                if (raw_e - tokens[k].start) <= (eff_max_dur + float(max_lookahead_sec)):
+                    snapped_start = k
+                break
+        # (b) If lookback exceeded tolerance, advance to the next full sentence start
+        if snapped_start is None:
+            forward_limit = max(float(max_lookback_sec) + 2.5, 8.0)
+            for k in range(first_idx + 1, n_tok):
+                if tokens[k].start - cur_w_start > forward_limit:
+                    break
+                if _is_true_sent_start(k):
+                    if (tokens[-1].end - tokens[k].start) >= min(float(min_dur) * 0.65, 12.0) or total_dur < float(min_dur):
+                        snapped_start = k
+                    break
+        if snapped_start is not None:
+            first_idx = snapped_start
+
+    # Dependent conjunction start protection ("Çünkü", "Fakat", "Ama", "Yani", "Because", "But", ...)
+    if first_idx > 0 and _is_dependent_start_word(tokens[first_idx].word):
+        cur_w_start = tokens[first_idx].start
+        conj_start: int | None = None
+        for k in range(first_idx - 1, -1, -1):
+            if cur_w_start - tokens[k].start > float(max_lookback_sec):
+                break
+            if _is_true_sent_start(k) and not _is_dependent_start_word(tokens[k].word):
+                if (raw_e - tokens[k].start) <= eff_max_dur:
+                    conj_start = k
+                break
+        if conj_start is None:
+            for k in range(first_idx + 1, n_tok):
+                if tokens[k].start - cur_w_start > 8.0:
+                    break
+                if _is_true_sent_start(k) and not _is_dependent_start_word(tokens[k].word):
+                    if (raw_e - tokens[k].start) >= float(min_dur) or (tokens[-1].end - tokens[k].start) >= float(min_dur):
+                        conj_start = k
+                    break
+        if conj_start is not None:
+            first_idx = conj_start
+
+    new_start = max(0.0, tokens[first_idx].start - float(pre_pad_sec))
+    if first_idx > 0:
+        prev_end = tokens[first_idx - 1].end
+        if new_start < prev_end + 0.03:
+            new_start = min(tokens[first_idx].start, prev_end + 0.03)
+
+    # ---- 2. DURATION & END SENTENCE ALIGNMENT ----
+    if last_idx < first_idx:
+        last_idx = first_idx
+
+    # Expand forward if shorter than min_dur
+    if (tokens[last_idx].end - new_start) < float(min_dur):
+        expanded: int | None = None
+        last_fit = last_idx
+        for k in range(last_idx + 1, n_tok):
+            cand_dur = tokens[k].end - new_start
+            if cand_dur > eff_max_dur:
+                break
+            last_fit = k
+            if cand_dur >= float(min_dur) and _is_true_sent_end(k):
+                expanded = k
+                break
+        last_idx = expanded if expanded is not None else last_fit
+
+    # Pull back if raw end already exceeds eff_max_dur
+    if (tokens[last_idx].end - new_start) > eff_max_dur:
+        pulled_sent: int | None = None
+        last_within = first_idx
+        for k in range(first_idx, n_tok):
+            cand_dur = tokens[k].end - new_start
+            if cand_dur > eff_max_dur:
+                break
+            last_within = k
+            if _is_true_sent_end(k):
+                pulled_sent = k
+        min_pull_dur = min(float(min_dur) * 0.65, 14.0)
+        if pulled_sent is not None and (tokens[pulled_sent].end - new_start) >= min_pull_dur:
+            last_idx = pulled_sent
+        else:
+            last_idx = last_within
+
+    # Check explicit trailing ellipsis/interrupted fragment (e.g. "...tamamlandı. Ve şimdi..." or "...görmüştük. [5s pause] Şim—")
+    min_keep_dur = min(float(min_dur), 18.0)
+    trimmed_broken_tail: int | None = None
+    if _has_incomplete_word_tail(tokens[last_idx].word):
+        for k in range(last_idx - 1, first_idx - 1, -1):
+            if (last_idx - k) > 4:
+                break
+            if _is_true_sent_end(k) and (tokens[k].end - new_start) >= min_keep_dur:
+                trimmed_broken_tail = k
+                break
+    elif (
+        last_idx > first_idx
+        and _is_true_sent_end(last_idx - 1)
+        and (
+            (tokens[last_idx].start - tokens[last_idx - 1].end) >= 3.5
+            or (raw_e - tokens[last_idx - 1].end) <= 0.85
+        )
+        and (tokens[last_idx - 1].end - new_start) >= min_keep_dur
+    ):
+        trimmed_broken_tail = last_idx - 1
+
+    if trimmed_broken_tail is not None:
+        last_idx = trimmed_broken_tail
+    elif not _is_true_sent_end(last_idx):
+        # Currently mid-sentence!
+        # Step A: extend forward up to max_lookahead_sec (5.5s) WITHOUT exceeding eff_max_dur
+        extended_end: int | None = None
+        anchor_end_ref = min(raw_e, tokens[last_idx].end)
+        for k in range(last_idx + 1, n_tok):
+            cand_dur = tokens[k].end - new_start
+            ext_sec = tokens[k].end - anchor_end_ref
+            if cand_dur > eff_max_dur or ext_sec > float(max_lookahead_sec):
+                break
+            if _is_true_sent_end(k):
+                extended_end = k
+                break
+
+        if extended_end is not None:
+            last_idx = extended_end
+        else:
+            # Step B: forward extension would exceed eff_max_dur or lookahead -> pull back to last completed sentence!
+            pulled_back: int | None = None
+            min_back_dur = min(float(min_dur) * 0.65, 14.0)
+            for k in range(last_idx - 1, first_idx - 1, -1):
+                if _is_true_sent_end(k) and (tokens[k].end - new_start) >= min_back_dur:
+                    pulled_back = k
+                    break
+            if pulled_back is not None:
+                last_idx = pulled_back
+
+    new_end = min(total_dur, tokens[last_idx].end + float(post_pad_sec))
+    if last_idx + 1 < n_tok:
+        next_start = tokens[last_idx + 1].start
+        new_end = min(new_end, max(tokens[last_idx].end, next_start - 0.04))
+
+    hard_cap = min(59.2, eff_max_dur + float(post_pad_sec) + float(pre_pad_sec))
+    if new_end - new_start > hard_cap:
+        new_end = new_start + hard_cap
+
+    new_start = round(max(0.0, new_start), 3)
+    new_end = round(min(total_dur, max(new_start + 0.5, new_end)), 3)
+    return new_start, new_end
 
 
 def snap_clip_to_sentence_boundaries(
     clip: SelectedShortClip,
     transcript: TranscriptResult,
     min_dur: float = 25.0,
-    max_dur: float = 55.0,
+    max_dur: float = 58.0,
 ) -> SelectedShortClip:
-    """Align clip start/end strictly to clean sentence boundaries without mid-sentence cuts.
-    - Start protection: if `start` falls mid-sentence (prev word lacks sentence-end punct and
-      gap < 0.45s), search up to 4.0s back for true sentence start (if <= max_dur); otherwise
-      search up to 4.5s forward for the next full sentence start (if >= min_dur).
-      Adds 0.18s pre-pad without bleeding into the previous sentence's last syllable.
-    - End protection: adjusts end into [min_dur, max_dur] on a sentence boundary when possible,
-      adds 0.20s post-pad without pulling in the next sentence's first word.
-    """
-    words = _flatten_transcript_words(transcript)
+    """Snap a SelectedShortClip's start/end onto clean Whisper sentence boundaries."""
+    words = _extract_timed_tokens(transcript)
     if not words:
         return clip
-
-    total_dur = max(float(transcript.duration_sec or 0.0), float(words[-1].end))
-
-    def _is_sent_start(idx: int) -> bool:
-        if idx <= 0:
-            return True
-        if _is_sentence_end_word(words[idx - 1].word):
-            return True
-        return (words[idx].start - words[idx - 1].end) >= 0.45
-
-    first_idx = next((i for i, w in enumerate(words) if w.end > clip.start_sec), 0)
-    last_idx = max(
-        first_idx,
-        next((i for i in range(len(words) - 1, -1, -1) if words[i].start < clip.end_sec), first_idx),
+    new_start, new_end = snap_to_sentence_boundaries(
+        transcript=transcript,
+        start_sec=clip.start_sec,
+        end_sec=clip.end_sec,
+        min_dur=min_dur,
+        max_dur=max_dur,
     )
-
-    # ---- START PROTECTION ----
-    if not _is_sent_start(first_idx):
-        snapped_start: int | None = None
-        # 1) Look back up to 4.0s for the true sentence start
-        cur_w_start = words[first_idx].start
-        for k in range(first_idx - 1, -1, -1):
-            if cur_w_start - words[k].start > 4.0:
-                break
-            if _is_sent_start(k):
-                if (clip.end_sec - words[k].start) <= max_dur:
-                    snapped_start = k
-                break
-        # 2) Otherwise look forward up to 4.5s for the next full sentence start
-        if snapped_start is None:
-            for k in range(first_idx + 1, len(words)):
-                if words[k].start - cur_w_start > 4.5:
-                    break
-                if _is_sent_start(k):
-                    if (clip.end_sec - words[k].start) >= min_dur or total_dur < min_dur:
-                        snapped_start = k
-                    break
-        if snapped_start is not None:
-            first_idx = snapped_start
-
-    # Dependent conjunction start protection ("Çünkü", "Fakat", "Ama", "Yani", ...)
-    if first_idx > 0 and _is_dependent_start_word(words[first_idx].word):
-        cur_w_start = words[first_idx].start
-        conj_start: int | None = None
-        # 1) Try pulling back up to 4.0s to the previous independent sentence start
-        for k in range(first_idx - 1, -1, -1):
-            if cur_w_start - words[k].start > 4.0:
-                break
-            if _is_sent_start(k) and not _is_dependent_start_word(words[k].word):
-                if (clip.end_sec - words[k].start) <= max_dur:
-                    conj_start = k
-                break
-        # 2) Otherwise shift forward (up to 8.0s) to the next full independent sentence start
-        if conj_start is None:
-            for k in range(first_idx + 1, len(words)):
-                if words[k].start - cur_w_start > 8.0:
-                    break
-                if _is_sent_start(k) and not _is_dependent_start_word(words[k].word):
-                    if (clip.end_sec - words[k].start) >= min_dur:
-                        conj_start = k
-                    break
-        if conj_start is not None:
-            first_idx = conj_start
-
-    pre_pad = 0.18
-    new_start = max(0.0, words[first_idx].start - pre_pad)
-    if first_idx > 0:
-        prev_end = words[first_idx - 1].end
-        if new_start < prev_end + 0.03:
-            new_start = min(words[first_idx].start, prev_end + 0.03)
-
-    # ---- DURATION CLAMP & END PROTECTION ----
-    if last_idx < first_idx:
-        last_idx = first_idx
-
-    # If clip is shorter than min_dur, expand forward to the next sentence end within max_dur
-    if (words[last_idx].end - new_start) < min_dur:
-        expanded: int | None = None
-        last_fit = last_idx
-        for k in range(last_idx + 1, len(words)):
-            cand_dur = words[k].end - new_start
-            if cand_dur > max_dur:
-                break
-            last_fit = k
-            if cand_dur >= min_dur and _is_sentence_end_word(words[k].word):
-                expanded = k
-                break
-        last_idx = expanded if expanded is not None else last_fit
-
-    # If clip exceeds max_dur, pull back to the last sentence end within max_dur
-    if (words[last_idx].end - new_start) > max_dur:
-        pulled_sent: int | None = None
-        last_within = first_idx
-        for k in range(first_idx, len(words)):
-            cand_dur = words[k].end - new_start
-            if cand_dur > max_dur:
-                break
-            last_within = k
-            if _is_sentence_end_word(words[k].word):
-                pulled_sent = k
-        last_idx = pulled_sent if (pulled_sent is not None and (words[pulled_sent].end - new_start) >= min_dur * 0.7) else last_within
-
-    # If ending mid-sentence OR trailing with an ellipsis/incomplete 1-3 word fragment
-    # (e.g. "...görmüştük. Şim—" / "...görmüştük. Şim..."), trim back to the last real
-    # completed sentence end. Keep scanning until BOTH >3 words AND >4.5s have passed.
-    # Only if none exists, try advancing cleanly to the next sentence end.
-    if not _is_real_sentence_end_word(words[last_idx].word):
-        trimmed_back: int | None = None
-        end_w_end = words[last_idx].end
-        min_keep_dur = min(min_dur, 20.0)
-        for k in range(last_idx - 1, first_idx - 1, -1):
-            words_after = last_idx - k
-            time_after = end_w_end - words[k].end
-            if words_after > 3 and time_after > 4.5:
-                break
-            if _is_real_sentence_end_word(words[k].word):
-                if (words[k].end - new_start) >= min_keep_dur:
-                    trimmed_back = k
-                break
-        if trimmed_back is not None:
-            last_idx = trimmed_back
-        elif not _is_sentence_end_word(words[last_idx].word):
-            for k in range(last_idx + 1, len(words)):
-                cand_dur = words[k].end - new_start
-                if cand_dur > max_dur:
-                    break
-                if _is_sentence_end_word(words[k].word):
-                    last_idx = k
-                    break
-
-    post_pad = 0.18
-    new_end = min(total_dur, words[last_idx].end + post_pad)
-    if last_idx + 1 < len(words):
-        next_start = words[last_idx + 1].start
-        new_end = min(new_end, max(words[last_idx].end, next_start - 0.04))
-
-    if new_end - new_start > 59.2:
-        new_end = new_start + 59.0
-
-    new_start = round(max(0.0, new_start), 3)
-    new_end = round(min(total_dur, max(new_start + 1.0, new_end)), 3)
-
     return SelectedShortClip(
         start_str=format_hh_mm_ss(new_start),
         end_str=format_hh_mm_ss(new_end),
@@ -387,7 +575,160 @@ def snap_clip_to_sentence_boundaries(
         title=clip.title,
         description=clip.description,
         reason=clip.reason,
+        score=clip.score,
     )
+
+
+def _is_outro_or_meta_text(text: str) -> bool:
+    """Return True if text contains unmistakable video sign-off, subscribe CTA, or channel meta chatter."""
+    norm = re.sub(r"\s+", " ", (text or "").strip())
+    if not norm:
+        return False
+    return any(pat.search(norm) is not None for pat in _OUTRO_AND_META_PATTERNS)
+
+
+def trim_or_reject_outro_clip(
+    clip: SelectedShortClip,
+    transcript: TranscriptResult,
+    min_keep_dur: float = 20.0,
+) -> SelectedShortClip | None:
+    """Conservatively strip attached video-end sign-off/CTA sentences from a clip's tail,
+    or reject the clip outright if it is predominantly an outro / CTA / channel-meta segment.
+    Never trims genuine action/story finales that lack explicit sign-off/CTA phrasing.
+    """
+    tokens = _extract_timed_tokens(transcript)
+    if not tokens:
+        if _is_outro_or_meta_text(f"{clip.title} {clip.description}"):
+            return None
+        return clip
+
+    in_clip = [
+        (idx, tok)
+        for idx, tok in enumerate(tokens)
+        if tok.end > clip.start_sec + 0.02 and tok.start < clip.end_sec - 0.02
+    ]
+    if not in_clip:
+        return clip
+
+    # Partition in-clip tokens into sentences
+    sentences: list[tuple[int, int, str]] = []  # (first_global_idx, last_global_idx, text)
+    sent_start_pos = 0
+    for pos in range(len(in_clip)):
+        g_idx, tok = in_clip[pos]
+        is_end = (pos == len(in_clip) - 1) or _is_real_sentence_end_word(tok.word)
+        if not is_end and (pos + 1) < len(in_clip):
+            next_tok = in_clip[pos + 1][1]
+            if (next_tok.start - tok.end) >= 0.50 and not _has_incomplete_word_tail(tok.word):
+                is_end = True
+        if is_end:
+            s_g_idx = in_clip[sent_start_pos][0]
+            s_text = " ".join(in_clip[p][1].word for p in range(sent_start_pos, pos + 1))
+            sentences.append((s_g_idx, g_idx, s_text))
+            sent_start_pos = pos + 1
+
+    if not sentences:
+        return clip
+
+    flagged = [_is_outro_or_meta_text(stext) for _, _, stext in sentences]
+    if not any(flagged):
+        return clip
+
+    # Reject whole clip if opening hook or majority of spoken time is outro/CTA/meta chatter
+    flagged_dur = sum(
+        max(0.1, tokens[e_g].end - tokens[s_g].start)
+        for (s_g, e_g, _), is_bad in zip(sentences, flagged)
+        if is_bad
+    )
+    total_spoken = max(
+        0.1,
+        sum(max(0.1, tokens[e_g].end - tokens[s_g].start) for s_g, e_g, _ in sentences),
+    )
+    if flagged[0] or (flagged_dur / total_spoken) >= 0.50:
+        return None
+
+    # Trim attached trailing outro/farewell sentence(s) from the end of the clip
+    keep_until_sent = len(sentences) - 1
+    while keep_until_sent >= 0 and flagged[keep_until_sent]:
+        keep_until_sent -= 1
+
+    if keep_until_sent < 0:
+        return None
+    if keep_until_sent == len(sentences) - 1:
+        return clip
+
+    last_good_g_idx = sentences[keep_until_sent][1]
+    first_bad_g_idx = sentences[keep_until_sent + 1][0]
+    total_dur = max(float(transcript.duration_sec or 0.0), float(tokens[-1].end))
+    trimmed_end = min(total_dur, tokens[last_good_g_idx].end + 0.18)
+    trimmed_end = min(trimmed_end, max(tokens[last_good_g_idx].end, tokens[first_bad_g_idx].start - 0.04))
+    trimmed_end = round(trimmed_end, 3)
+
+    if (trimmed_end - clip.start_sec) < float(min_keep_dur):
+        return None
+
+    return SelectedShortClip(
+        start_str=format_hh_mm_ss(clip.start_sec),
+        end_str=format_hh_mm_ss(trimmed_end),
+        start_sec=clip.start_sec,
+        end_sec=trimmed_end,
+        title=clip.title,
+        description=clip.description,
+        reason=clip.reason,
+        score=clip.score,
+    )
+
+
+def _clip_overlap_ratio(a: SelectedShortClip, b: SelectedShortClip) -> float:
+    """Return overlap fraction relative to the shorter candidate's duration."""
+    inter = min(a.end_sec, b.end_sec) - max(a.start_sec, b.start_sec)
+    if inter <= 0.0:
+        return 0.0
+    shorter = max(0.1, min(a.end_sec - a.start_sec, b.end_sec - b.start_sec))
+    return inter / shorter
+
+
+def select_top_shorts(
+    candidates: list[SelectedShortClip],
+    max_clips: int = DEFAULT_MAX_SHORTS_CLIPS,
+    min_score: float = DEFAULT_MIN_SHORT_SCORE,
+    max_overlap_ratio: float = 0.40,
+) -> list[SelectedShortClip]:
+    """Global quality-gated Shorts selector with zero quota-padding:
+    1. Strictly drops every candidate with `score < min_score` (never lowers bar to fill `max_clips`).
+    2. Ranks surviving candidates globally from highest score to lowest score.
+    3. Deduplicates overlapping windows (`overlap_ratio > max_overlap_ratio`), keeping the higher score.
+    4. Applies strict `[:max_clips]` ceiling so `_shorts_01` is the #1 highest-scoring candidate.
+    """
+    limit = max(0, int(max_clips))
+    if limit == 0 or not candidates:
+        return []
+
+    bar = float(min_score)
+    qualified = [
+        c
+        for c in candidates
+        if c.end_sec > c.start_sec and float(c.score) >= bar
+    ]
+    if not qualified:
+        return []
+
+    ranked = sorted(
+        qualified,
+        key=lambda c: (
+            -round(float(c.score), 4),
+            abs(c.duration_sec - 42.5),
+            c.start_sec,
+        ),
+    )
+
+    selected: list[SelectedShortClip] = []
+    for cand in ranked:
+        if any(_clip_overlap_ratio(cand, kept) > float(max_overlap_ratio) for kept in selected):
+            continue
+        selected.append(cand)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def _parse_raw_clip_items(
@@ -448,6 +789,8 @@ def _parse_raw_clip_items(
         title = str(item.get("title") or item.get("baslik") or "Shorts").strip()
         desc = str(item.get("description") or item.get("aciklama") or "#shorts").strip()
         reason = str(item.get("reason") or item.get("neden_secildi") or "").strip()
+        raw_score = item.get("score") if item.get("score") is not None else item.get("puan")
+        score = normalize_candidate_score(raw_score, default_if_missing=7.5)
 
         raw_clip = SelectedShortClip(
             start_str=format_hh_mm_ss(s_sec),
@@ -457,15 +800,20 @@ def _parse_raw_clip_items(
             title=title,
             description=desc,
             reason=reason,
+            score=score,
         )
         snapped = snap_clip_to_sentence_boundaries(
             raw_clip,
             transcript,
-            min_dur=25.0,
-            max_dur=55.0,
+            min_dur=22.0,
+            max_dur=58.0,
         )
-        if 22.0 <= snapped.duration_sec <= 59.2:
-            parsed.append(snapped)
+        cleaned = trim_or_reject_outro_clip(snapped, transcript, min_keep_dur=20.0)
+        if cleaned is None:
+            _bump("outro_rejected")
+            continue
+        if 20.0 <= cleaned.duration_sec <= 59.2:
+            parsed.append(cleaned)
             _bump("accepted")
         else:
             _bump("snap_rejected")
@@ -481,18 +829,22 @@ def select_clips_ollama(
     model_name: str = "qwen2.5:7b",
     min_duration: int = 35,
     max_duration: int = 50,
+    max_clips: int = DEFAULT_MAX_SHORTS_CLIPS,
+    min_score: float = DEFAULT_MIN_SHORT_SCORE,
     base_url: str = OLLAMA_BASE_URL,
     progress_callback: Callable[[float], None] | None = None,
     action_energy: dict[str, Any] | None = None,
     action_energy_provider: Callable[[], dict[str, Any] | None] | None = None,
     on_fallback: Callable[[str], None] | None = None,
 ) -> list[SelectedShortClip]:
-    """Analyze transcript in 5-minute (300s) chunks with 1-minute (60s) overlap via Ollama JSON Schema.
-    Automatically falls back to select_clips_fast_no_ai on connection/timeout/JSON error or 0 valid clips.
+    """Analyze transcript in 5-minute (300s) chunks with 1-minute (60s) overlap via Ollama JSON Schema,
+    pool all candidates globally, filter strictly by `min_score`, and cap to `[:max_clips]` without quota padding.
+    Falls back to `select_clips_fast_no_ai` ONLY on transport/timeout/JSON errors where 0 windows succeeded.
     """
     if not transcript.segments:
         return []
 
+    eff_max_clips = normalize_max_shorts_clips(max_clips)
     chunk_len = 300.0
     step_len = 240.0  # 5 min window, 1 min overlap
     total_dur = max(1.0, transcript.duration_sec)
@@ -508,14 +860,18 @@ def select_clips_ollama(
 
     all_candidates: list[SelectedShortClip] = []
     raw_count = 0
+    windows_attempted = 0
+    windows_succeeded = 0
     reject_stats: dict[str, int] = {
         "parse_err": 0,
         "dur_rejected": 0,
         "snap_rejected": 0,
+        "outro_rejected": 0,
         "accepted": 0,
     }
     last_reason = "no_valid_clips"
     spoken_lang = transcript.language or "auto"
+    total_dur_str = format_hh_mm_ss(total_dur)
 
     for idx, (w_start, w_end) in enumerate(windows):
         check_cancelled("shorts_ai_ollama")
@@ -525,11 +881,22 @@ def select_clips_ollama(
                 progress_callback((idx + 1) / len(windows))
             continue
 
+        windows_attempted += 1
+        is_tail_window = (total_dur >= 120.0) and (w_end >= total_dur - 45.0)
+        tail_guard_note = (
+            "TAIL WINDOW WARNING: This window reaches the end of the full video. "
+            "Strictly REJECT closing wrap-ups, vehicle/topic summaries, farewells, and subscribe/comment CTAs!\n"
+            if is_tail_window
+            else ""
+        )
         user_prompt = (
             f"Detected spoken language code of video: {spoken_lang}\n"
             f"REMINDER: Generate title, description, and reason strictly in the video's spoken language ({spoken_lang})!\n"
-            f"Window range: {format_hh_mm_ss(w_start)} - {format_hh_mm_ss(w_end)}\n"
-            f"Target clip duration: {min_duration} - {max_duration} seconds.\n\n"
+            f"Full video duration: {total_dur_str} | Current window: {format_hh_mm_ss(w_start)} - {format_hh_mm_ss(w_end)}\n"
+            f"Target clip duration: {min_duration} - {max_duration} seconds.\n"
+            f"{tail_guard_note}"
+            "NO QUOTA RULE: Do NOT try to fill a clip count. If this window has no standalone-watchable "
+            "moment scoring >= 7.0/10, return `{\"clips\": []}`. Never select outros, summaries, CTAs, or channel meta-chat.\n\n"
             f"Timestamped transcript:\n{chunk_text}"
         )
 
@@ -575,6 +942,7 @@ def select_clips_ollama(
             parsed_json = json.loads(content_str)
             items = parsed_json.get("clips", []) if isinstance(parsed_json, dict) else parsed_json
             if isinstance(items, list):
+                windows_succeeded += 1
                 raw_count += len(items)
                 all_candidates.extend(
                     _parse_raw_clip_items(
@@ -587,6 +955,8 @@ def select_clips_ollama(
                         stats=reject_stats,
                     )
                 )
+            else:
+                last_reason = "llm_json_error"
         except json.JSONDecodeError:
             last_reason = "llm_json_error"
 
@@ -594,12 +964,16 @@ def select_clips_ollama(
             progress_callback((idx + 1) / len(windows))
 
     check_cancelled("shorts_ai_ollama")
-    clips = _deduplicate_overlapping_clips(all_candidates)
-    if clips:
+    if windows_succeeded > 0 or windows_attempted == 0:
+        clips = select_top_shorts(
+            all_candidates,
+            max_clips=eff_max_clips,
+            min_score=min_score,
+        )
         _log_shorts_diag(
-            f"ai_ok engine=ollama clips={len(clips)} raw_candidates={raw_count} "
+            f"ai_ok engine=ollama clips={len(clips)} max_clips={eff_max_clips} raw_candidates={raw_count} "
             f"parse_err={reject_stats['parse_err']} dur_rej={reject_stats['dur_rejected']} "
-            f"snap_rej={reject_stats['snap_rejected']}"
+            f"snap_rej={reject_stats['snap_rejected']} outro_rej={reject_stats['outro_rejected']}"
         )
         return clips
 
@@ -613,6 +987,7 @@ def select_clips_ollama(
         action_energy=eff_energy,
         min_duration=min_duration,
         max_duration=max_duration,
+        max_clips=eff_max_clips,
         progress_callback=progress_callback,
     )
     _log_shorts_diag(
@@ -635,23 +1010,26 @@ def select_clips_gemini(
     model_name: str = DEFAULT_GEMINI_MODEL,
     min_duration: int = 35,
     max_duration: int = 50,
+    max_clips: int = DEFAULT_MAX_SHORTS_CLIPS,
+    min_score: float = DEFAULT_MIN_SHORT_SCORE,
     progress_callback: Callable[[float], None] | None = None,
     action_energy: dict[str, Any] | None = None,
     action_energy_provider: Callable[[], dict[str, Any] | None] | None = None,
     on_fallback: Callable[[str], None] | None = None,
     retry_wait_sec: float = 2.5,
 ) -> list[SelectedShortClip]:
-    """Select strong 35-50s Shorts clips using google-genai with unified fallback model rotation.
-    Raises GeminiAPIError immediately on 401/403 auth errors or when all fallback models fail;
-    falls back to select_clips_fast_no_ai only when Gemini succeeds with 0 valid clips.
+    """Select strong 35-50s Shorts clips using google-genai with unified fallback model rotation,
+    strict quality bar (`min_score`), and strict `[:max_clips]` ceiling without quota-padding.
     """
     if not transcript.segments:
         return []
 
+    eff_max_clips = normalize_max_shorts_clips(max_clips)
     reject_stats: dict[str, int] = {
         "parse_err": 0,
         "dur_rejected": 0,
         "snap_rejected": 0,
+        "outro_rejected": 0,
         "accepted": 0,
     }
 
@@ -666,6 +1044,7 @@ def select_clips_gemini(
             action_energy=eff_energy,
             min_duration=min_duration,
             max_duration=max_duration,
+            max_clips=eff_max_clips,
             progress_callback=progress_callback,
         )
         _log_shorts_diag(
@@ -691,6 +1070,9 @@ def select_clips_gemini(
         class GeminiClipSchema(BaseModel):
             start: str = Field(description="Clip start timestamp strictly in HH:MM:SS format")
             end: str = Field(description="Clip end timestamp strictly in HH:MM:SS format")
+            score: float = Field(
+                description="Honest standalone Shorts quality score from 1.0 to 10.0 (only >= 7.0 qualifies)"
+            )
             title: str = Field(
                 description="Engaging Shorts title strictly in the spoken language of the video"
             )
@@ -698,7 +1080,7 @@ def select_clips_gemini(
                 description="Shorts description and hashtags strictly in the spoken language of the video"
             )
             reason: str = Field(
-                description="Short explanation of why this clip is strong, in the spoken language of the video"
+                description="Short explanation of why this clip works standalone, in the spoken language of the video"
             )
 
         client = genai.Client(
@@ -715,6 +1097,10 @@ def select_clips_gemini(
             f"Detected spoken language: {spoken_lang}\n"
             f"Total duration: {total_dur_str}\n"
             f"Required clip duration: {min_duration} - {max_duration} seconds.\n"
+            "NO QUOTA RULE: Do NOT pad to a fixed count. Return ONLY genuinely standalone-watchable moments "
+            "(score >= 7.0/10); if 0 moments qualify, return an empty list `[]`.\n"
+            "NEVER select video outros/farewells, vehicle/topic wrap-up summaries, like/subscribe/comment CTAs, "
+            "or channel meta-planning talk.\n"
             "IMPORTANT: Whatever spoken language is used in the video transcript, generate title, "
             "description, and reason strictly in that same spoken language!\n\n"
             f"Timestamped transcript:\n{transcript_text}"
@@ -812,25 +1198,27 @@ def select_clips_gemini(
         _log_shorts_diag(f"shorts_gemini_error err={exc}")
         raise GeminiAPIError("models_failed", str(exc)) from exc
 
-    clips = _deduplicate_overlapping_clips(
-        _parse_raw_clip_items(
-            raw_list,
-            transcript,
-            min_duration,
-            max_duration,
-            stats=reject_stats,
-        )
+    parsed_candidates = _parse_raw_clip_items(
+        raw_list,
+        transcript,
+        min_duration,
+        max_duration,
+        stats=reject_stats,
+    )
+    clips = select_top_shorts(
+        parsed_candidates,
+        max_clips=eff_max_clips,
+        min_score=min_score,
     )
     if progress_callback is not None:
         progress_callback(1.0)
-    if clips:
-        _log_shorts_diag(
-            f"ai_ok engine=gemini model={succeeded_model} clips={len(clips)} raw_candidates={len(raw_list)} "
-            f"parse_err={reject_stats['parse_err']} dur_rej={reject_stats['dur_rejected']} "
-            f"snap_rej={reject_stats['snap_rejected']}"
-        )
-        return clips
-    return _fallback("no_valid_clips", raw_candidates=len(raw_list))
+    _log_shorts_diag(
+        f"ai_ok engine=gemini model={succeeded_model} clips={len(clips)} max_clips={eff_max_clips} "
+        f"raw_candidates={len(raw_list)} parse_err={reject_stats['parse_err']} "
+        f"dur_rej={reject_stats['dur_rejected']} snap_rej={reject_stats['snap_rejected']} "
+        f"outro_rej={reject_stats['outro_rejected']}"
+    )
+    return clips
 
 
 # ---------------------------------------------------------------------------
@@ -876,13 +1264,15 @@ def select_clips_fast_no_ai(
     action_energy: dict[str, Any] | None = None,
     min_duration: int = 35,
     max_duration: int = 50,
+    max_clips: int = DEFAULT_MAX_SHORTS_CLIPS,
     progress_callback: Callable[[float], None] | None = None,
 ) -> list[SelectedShortClip]:
     """Zero-VRAM / Zero-API clip selector combining speech density + audio energy peaks.
     When speech segments are empty (pure gameplay / muted mic), falls back to sliding
-    audio-action-peak windows.
+    audio-action-peak windows, strictly capped by `max_clips`.
     """
     segs = transcript.segments
+    eff_cap = normalize_max_shorts_clips(max_clips)
 
     per_sec_map: dict[int, dict[str, Any]] = {}
     if action_energy and "saniye_bazli" in action_energy:
@@ -946,12 +1336,12 @@ def select_clips_fast_no_ai(
             cursor += step_sec
         candidates = peak_candidates if peak_candidates else energy_only_candidates
         candidates.sort(key=lambda item: item[0], reverse=True)
-        max_clips = max(1, min(10, int(total_dur // 240) + 1))
+        cap_silent = min(eff_cap, max(1, min(10, int(total_dur // 240) + 1)))
         min_spacing = 15.0
         selected_fallback: list[SelectedShortClip] = []
         top_score = candidates[0][0] if candidates else 0.0
         for score, clip in candidates:
-            if len(selected_fallback) >= max_clips:
+            if len(selected_fallback) >= cap_silent:
                 break
             if selected_fallback and score < top_score * 0.68:
                 break
@@ -1075,14 +1465,14 @@ def select_clips_fast_no_ai(
             )
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    max_clips = max(1, min(10, int(transcript.duration_sec // 240) + 1))
+    cap_speech = min(eff_cap, max(1, min(10, int(transcript.duration_sec // 240) + 1)))
     min_spacing = 15.0
 
     selected: list[SelectedShortClip] = []
     top_score = candidates[0][0] if candidates else 0.0
 
     for score, clip in candidates:
-        if len(selected) >= max_clips:
+        if len(selected) >= cap_speech:
             break
         if selected and score < top_score * 0.68:
             break
@@ -1091,11 +1481,13 @@ def select_clips_fast_no_ai(
             for ex in selected
         )
         if not overlaps:
-            selected.append(
-                snap_clip_to_sentence_boundaries(clip, transcript, min_dur=25.0, max_dur=55.0)
-            )
+            snapped = snap_clip_to_sentence_boundaries(clip, transcript, min_dur=22.0, max_dur=58.0)
+            cleaned = trim_or_reject_outro_clip(snapped, transcript, min_keep_dur=18.0)
+            if cleaned is not None:
+                cleaned.score = round(min(10.0, max(7.0, 6.5 + score * 3.0)), 3)
+                selected.append(cleaned)
 
-    selected = _deduplicate_overlapping_clips(selected)
+    selected = select_top_shorts(selected, max_clips=cap_speech, min_score=0.0)
     if progress_callback is not None:
         progress_callback(1.0)
     return selected

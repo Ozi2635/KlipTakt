@@ -76,7 +76,7 @@ def generate_ass_subtitles(
     srt_path: Path | None = None,
 ) -> int:
     """Generate 0-based vertical 1080x1920 .ass subtitles (UTF-8 BOM) for a Shorts clip."""
-    clip_duration = max(0.1, (clip_end_sec - clip_start_sec) + 0.5)
+    clip_duration = max(0.1, clip_end_sec - clip_start_sec)
     sample_parts: list[str] = []
     for seg in transcript.segments:
         if seg.end >= clip_start_sec and seg.start <= clip_end_sec:

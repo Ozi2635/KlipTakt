@@ -30,7 +30,20 @@ from core.gemini_models import (
     is_gemini_quota_error,
 )
 from core.logging_utils import append_diag_log
-from core.rough_cut import _filter_whisper_words, _mm_ss, _text_preview
+from core.rough_cut import (
+    RoughCutCandidateSegment,
+    _filter_whisper_words,
+    _mm_ss,
+    _text_preview,
+    apply_reaction_preroll,
+    resolve_profile_reaction_params,
+)
+
+AI_AGGRESSIVENESS_TO_CUT_PROFILE: dict[str, str] = {
+    "strict": "tight",
+    "balanced": "balanced",
+    "light": "relaxed",
+}
 
 AGGRESSIVENESS_MAX_DROP: dict[str, float] = {
     "light": 0.30,
@@ -80,6 +93,22 @@ OLLAMA_AI_EDIT_SCHEMA: dict[str, Any] = {
     "required": ["drops"],
 }
 
+_UNIVERSAL_DECISION_RULES = (
+    "Universal editing rules (apply to every game and creator):\n"
+    "1. Setup->Payoff Context: If you keep a setup (target callout, question, plan, or build-up), NEVER drop "
+    "its following payoff (hit, reaction, answer, or outcome block); conversely, if you keep a payoff/reaction, "
+    "preserve the brief 1-sentence leading setup context needed to understand it.\n"
+    "2. Short Reaction > Long Side Monologue: Do NOT mistake long, grammatically smooth off-topic side monologues "
+    "for high-value narration (drop as 'off_topic'). Prioritize short, high-energy in-the-moment reactions, "
+    "jokes, and punchlines (including blocks tagged 'reaction_preroll') over long tangential side talk.\n"
+    "3. Meta-Chatter & Repetition Filtering: Drop unscripted session/recording meta-talk (e.g. 'bir maç/posta daha atayım', "
+    "'bir şeyler çıkarsa kapanışa geçeriz', 'yoruldum', matchmaking queue or menu waiting commentary) and repeated "
+    "second tellings of the same complaint or side tangent — in STRICT mode, drop them even when spoken fluently. "
+    "Preserve the video's meaningful opening greeting/topic hook and genuine closing sign-off unless the user edit note asks to remove them.\n"
+    "4. User Edit Note Absolute Priority: When a User edit note is provided, it overrides ALL general pacing, "
+    "aggressiveness, and filtering rules above."
+)
+
 _SYSTEM_PROMPT = (
     "You are a precision video editor performing a transcript-based AI cut pass. "
     "Given numbered timestamped macro transcript blocks (up to ~20-30s each), return ONLY the IDs of blocks "
@@ -90,6 +119,7 @@ _SYSTEM_PROMPT = (
     "speaker visibly stumbles and restarts the exact same sentence. "
     "Humming/filler rule: non-verbal melody/humming or isolated sigh blocks (e.g. 'ta ra ra', "
     "'dı rı rı', 'da ra ra', standalone sighs/humming) should be dropped with reason 'filler'. "
+    f"{_UNIVERSAL_DECISION_RULES}\n"
     'Respond strictly with valid JSON: {"drops": [{"id": 14, "reason": "retake"}]}.'
 )
 
@@ -100,11 +130,13 @@ _AGGRESSIVENESS_GUIDES: dict[str, str] = {
     ),
     "balanced": (
         "Profile: BALANCED. Drop retakes, repeated phrases, filler/hesitation blocks, "
-        "dead air, and clearly off-topic rambling. Preserve story flow, reactions, and high-action moments. Max ~50% removed."
+        "dead air, and clearly off-topic rambling. Preserve story flow, setup->payoff pairs, reactions, and high-action moments. Max ~50% removed."
     ),
     "strict": (
-        "Profile: STRICT (tight YouTube pacing). Aggressively remove retakes, slow intros, "
-        "filler, dead air, repetition, and low-energy tangents while keeping key points and punchlines. Max ~70% removed."
+        "Profile: STRICT (tight YouTube pacing). Aggressively remove retakes, filler, dead air, "
+        "in-recording meta-chatter ('bir maç/posta daha atayım', 'yoruldum', queue/menu waiting talk), "
+        "second/repeated complaints, and long off-topic side monologues — even if spoken fluently — while preserving "
+        "the opening greeting/hook, setup->payoff context, short high-energy reactions, and closing sign-off. Max ~70% removed."
     ),
 }
 
@@ -120,10 +152,21 @@ class AIEditBlock:
     action_level: str = "low"  # "low" | "mid" | "high"
     has_speech: bool = True
     speaker_source: str = ""  # "" | "mic" | "discord" | "both"
+    raw_start_sec: float | None = None
 
     @property
     def duration_sec(self) -> float:
         return round(max(0.0, self.end_sec - self.start_sec), 3)
+
+    @property
+    def speech_start_sec(self) -> float:
+        return float(self.raw_start_sec) if self.raw_start_sec is not None else float(self.start_sec)
+
+    @property
+    def preroll_sec(self) -> float:
+        if not self.has_speech or self.raw_start_sec is None:
+            return 0.0
+        return round(max(0.0, float(self.raw_start_sec) - float(self.start_sec)), 3)
 
 
 @dataclass
@@ -168,8 +211,9 @@ def _format_block_line(block: AIEditBlock) -> str:
         return f"[#{block.block_id} | {ts} | {block.duration_sec:.1f}s | LOCKED: GAME ACTION]"
     act_tag = f" | action:{block.action_level}" if block.action_level in ("mid", "high") else ""
     spk_tag = f" | {block.speaker_source}" if block.speaker_source in ("mic", "discord", "both") else ""
+    pre_tag = f" | reaction_preroll:{block.preroll_sec:.1f}s" if block.preroll_sec >= 0.5 else ""
     safe_text = re.sub(r"\s+", " ", block.text).strip()
-    return f'[#{block.block_id} | {ts} | {block.duration_sec:.1f}s{act_tag}{spk_tag}] "{safe_text}"'
+    return f'[#{block.block_id} | {ts} | {block.duration_sec:.1f}s{act_tag}{spk_tag}{pre_tag}] "{safe_text}"'
 
 
 def _build_window_prompt(
@@ -182,12 +226,14 @@ def _build_window_prompt(
     lines = [
         f"Spoken language: {spoken_lang}",
         _AGGRESSIVENESS_GUIDES[agg_key],
+        _UNIVERSAL_DECISION_RULES,
     ]
     note = edit_note.strip()
     if note:
         lines.append(
-            f"User edit note (highest priority): {note}\n"
-            "CRITICAL NOTE RULE: Protection phrases in the note (e.g. 'atma', 'koru', 'elleme', "
+            f"User edit note (ABSOLUTE OVERRIDE PRIORITY over all general rules above): {note}\n"
+            "CRITICAL NOTE RULE: This custom user instruction strictly overrides default pacing/topic weights. "
+            "Protection phrases in the note (e.g. 'atma', 'koru', 'elleme', "
             "'kırpma', 'tut', 'keep', \"don't drop\") mean matching blocks MUST BE KEPT — NEVER drop "
             'them with reason "user_note". Only use reason "user_note" for blocks the user explicitly asked to remove/skip.'
         )
@@ -230,10 +276,14 @@ def build_ai_edit_blocks(
     max_block_sec: float = 28.0,
     max_words: int = 90,
     pause_split_sec: float = 2.5,
+    aggressiveness: str = "balanced",
+    reaction_silence_threshold_sec: float | None = None,
+    reaction_preroll_sec: float | None = None,
 ) -> list[AIEditBlock]:
     """Chunk Whisper word timestamps into macro ~20-30s natural thought blocks
-    without splitting on short breath pauses (< 2.5s).
-    Adds 2-layer game action protection ONLY when a dedicated game audio track exists
+    without splitting on short breath pauses (< 2.5s), bridge Phase 2-a reaction pre-roll
+    (8+ s silence -> profile-matched 3.0-4.5s pre-roll with record-start guard), and add
+    2-layer game action protection ONLY when a dedicated game audio track exists
     (mikrofon_kanal_no != oyun_kanal_no), including rolling transient delta peaks.
     """
     ses_info = analysis_data.get("ses_kanallari") or {}
@@ -393,6 +443,7 @@ def build_ai_edit_blocks(
                 action_level=_speech_action_level(b_start, b_end),
                 has_speech=True,
                 speaker_source=_speaker_label(b_start, b_end),
+                raw_start_sec=b_start,
             )
         )
 
@@ -432,8 +483,59 @@ def build_ai_edit_blocks(
                             locked_action=True,
                             action_level="high",
                             has_speech=False,
+                            raw_start_sec=round(cand_start, 3),
                         )
                     )
+
+    # Bridge Rough Cut Phase 2-a Reaction Pre-Roll (rescues silent focus/aiming before post-silence reactions;
+    # preserves record-start first-segment guard and clamps safely against prior speech/action blocks)
+    blocks.sort(
+        key=lambda b: (
+            b.speech_start_sec if b.has_speech and not b.locked_action else b.start_sec,
+            b.start_sec,
+            b.end_sec,
+        )
+    )
+    cut_profile_key = AI_AGGRESSIVENESS_TO_CUT_PROFILE.get(aggressiveness, "balanced")
+    def_thresh, def_preroll = resolve_profile_reaction_params(cut_profile_key)
+    eff_thresh = (
+        def_thresh
+        if reaction_silence_threshold_sec is None
+        else max(0.0, float(reaction_silence_threshold_sec))
+    )
+    eff_preroll = (
+        def_preroll
+        if reaction_preroll_sec is None
+        else max(0.0, float(reaction_preroll_sec))
+    )
+    if blocks and eff_preroll > 0.0:
+        candidate_segments = [
+            RoughCutCandidateSegment(
+                start_sec=blk.start_sec,
+                end_sec=blk.end_sec,
+                kind="speech" if blk.has_speech and not blk.locked_action else "action",
+                raw_start_sec=blk.speech_start_sec,
+                raw_end_sec=blk.end_sec,
+            )
+            for blk in blocks
+        ]
+        preroll_res = apply_reaction_preroll(
+            candidate_segments,
+            reaction_silence_threshold_sec=eff_thresh,
+            reaction_preroll_sec=eff_preroll,
+            min_bound_sec=0.0,
+            max_bound_sec=None,
+        )
+        if len(preroll_res.intervals) == len(blocks):
+            for blk, (new_s, new_e) in zip(blocks, preroll_res.intervals):
+                blk.start_sec = round(new_s, 3)
+                blk.end_sec = round(new_e, 3)
+        if preroll_res.triggered_count > 0:
+            video_name = str(analysis_data.get("video_adi") or "unknown")
+            _log_ai_edit(
+                f"reaction_preroll video={video_name} agg={aggressiveness} "
+                f"triggered={preroll_res.triggered_count} rescued_sec={preroll_res.rescued_sec:.2f}"
+            )
 
     blocks.sort(key=lambda b: (b.start_sec, b.end_sec))
     for idx, blk in enumerate(blocks, start=1):
@@ -594,6 +696,208 @@ def _apply_dialogue_island_guard(
     return guarded
 
 
+_NOISE_OR_MIC_CHECK_TOKENS: frozenset[str] = frozenset(
+    {
+        "ee", "eee", "ıı", "ııı", "ii", "iii", "uh", "um", "hmm", "hm",
+        "ah", "oh", "eh", "uff", "of", "şey", "sey", "alo", "alooo",
+        "ses", "deneme", "test", "kontrol", "ta", "ra", "dı", "rı",
+        "da", "la", "na", "bir", "iki", "uc", "üç",
+    }
+)
+
+_INTRO_NOTE_TARGETS: tuple[str, ...] = (
+    "giriş", "giris", "açılış", "acilis", "selamlama",
+    "başlangıç", "baslangic", "ilk blok", "ilk kısım", "ilk kisim",
+    "intro", "opening", "greeting",
+)
+
+_OUTRO_NOTE_TARGETS: tuple[str, ...] = (
+    "kapanış", "kapanis", "veda", "son blok", "son kısım", "son kisim",
+    "bitiş", "bitis", "outro", "ending", "closing", "sign-off", "signoff",
+)
+
+_NOTE_PROTECT_CUES: tuple[str, ...] = (
+    "atma", "kesme", "silme", "kırpma", "kirpma", "eleme",
+    "çıkarma", "cikarma", "kaldırma", "kaldirma", "geçme", "gecme",
+    "atlama", "koru", "tut", "elleme", "kalsın", "kalsin", "bırak", "birak",
+    "keep", "preserve", "protect", "don't", "dont", "do not", "never",
+)
+
+_NOTE_DROP_VERBS_RE = re.compile(
+    r"\b(?:"
+    r"at(?:ın|in|alım|alim|sın|sin|abilir\w*)?|"
+    r"kes(?:in|elim|sin|ebilir\w*)?|"
+    r"sil(?:in|elim|sin|ebilir\w*)?|"
+    r"kırp\w*|kirp\w*|eley\w*|ele|"
+    r"çıkar\w*|cikar\w*|kaldır\w*|kaldir\w*|"
+    r"geç(?:in|elim|sin|ebilir\w*)?|gec(?:in|elim|sin|ebilir\w*)?|"
+    r"atla(?:yın|yin|yalım|yalim|sın|sin)?|"
+    r"drop\w*|remov\w*|skip\w*|cut|trim\w*|delet\w*"
+    r")\b",
+    flags=re.IGNORECASE | re.UNICODE,
+)
+
+_OUTRO_FAREWELL_CUES: tuple[str, ...] = (
+    "görüşürüz", "gorusuruz", "hoşça kalın", "hosca kalin",
+    "kendinize iyi bakın", "kendinize iyi bakin",
+    "izlediğiniz için", "izlediginiz icin", "abone ol",
+    "bir sonraki videoda", "sonraki videoda", "bu videoluk",
+    "bugünlük bu kadar", "bugunluk bu kadar",
+    "thanks for watching", "see you", "next video", "take care", "bye",
+)
+
+_QUEUE_OR_META_WAIT_CUES: tuple[str, ...] = (
+    "eşleştirme", "eslestirme", "kuyruk", "maç arıyor", "mac ariyor",
+    "sıra bekliyor", "sira bekliyor", "menüde", "menude", "lobide",
+    "bir maç daha", "bir mac daha", "bir posta daha",
+    "bir şeyler çıkarsa", "bir seyler cikarsa",
+    "kaydı kapat", "kaydi kapat", "kaydı durdur", "kaydi durdur",
+    "matchmaking", "in queue", "waiting for match", "stop recording",
+)
+
+
+def _tokenize_speech_words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", (text or "").lower(), flags=re.UNICODE)
+
+
+def _is_meaningful_speech_block(blk: AIEditBlock) -> bool:
+    """Return True for a valid opening/closing speech block (rejecting brief 'ee/alo' mic checks or humming)."""
+    if not blk.has_speech or blk.locked_action:
+        return False
+    spoken_dur = max(0.0, blk.end_sec - blk.speech_start_sec)
+    tokens = _tokenize_speech_words(blk.text)
+    eff_words = max(int(blk.word_count), len(tokens))
+    if spoken_dur < 1.2 or eff_words < 3:
+        return False
+    if tokens:
+        non_noise = [t for t in tokens if t not in _NOISE_OR_MIC_CHECK_TOKENS and len(t) > 1]
+        if not non_noise:
+            return False
+        if len(tokens) <= 4 and len(non_noise) < 2 and int(blk.word_count) <= 4:
+            return False
+    return True
+
+
+def _note_requests_section_drop(edit_note: str, target_cues: tuple[str, ...]) -> bool:
+    """Return True only when the user's custom edit note explicitly asks to drop/skip the section."""
+    note = (edit_note or "").strip().lower()
+    if not note:
+        return False
+    clauses = re.split(
+        r"[,;.\n!]+|\b(?:ama|fakat|ancak|yalnız|yalniz|but|while|whereas)\b",
+        note,
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    for raw_clause in clauses:
+        clause = raw_clause.strip()
+        if not clause or not any(cue in clause for cue in target_cues):
+            continue
+        if any(prot in clause for prot in _NOTE_PROTECT_CUES):
+            continue
+        if _NOTE_DROP_VERBS_RE.search(clause):
+            return True
+    return False
+
+
+def _is_same_take_restart(
+    first_blk: AIEditBlock,
+    next_blk: AIEditBlock,
+    dropped_ids: dict[int, str],
+) -> bool:
+    """Allow Take 1 to stay dropped ONLY when marked 'retake' and an immediately following kept block
+    restarts with the same opening words."""
+    if dropped_ids.get(first_blk.block_id) != "retake" or next_blk.block_id in dropped_ids:
+        return False
+    if (next_blk.speech_start_sec - first_blk.end_sec) > 12.0:
+        return False
+    t1 = [t for t in _tokenize_speech_words(first_blk.text) if t not in _NOISE_OR_MIC_CHECK_TOKENS]
+    t2 = [t for t in _tokenize_speech_words(next_blk.text) if t not in _NOISE_OR_MIC_CHECK_TOKENS]
+    return len(t1) >= 2 and len(t2) >= 2 and t1[:2] == t2[:2]
+
+
+def _has_farewell_cue(blk: AIEditBlock) -> bool:
+    low = (blk.text or "").lower()
+    return any(cue in low for cue in _OUTRO_FAREWELL_CUES)
+
+
+def _is_queue_or_meta_waiting_outro(blk: AIEditBlock) -> bool:
+    """Detect trailing matchmaking queue / menu waiting rambles that should not be locked as outros."""
+    low = (blk.text or "").lower()
+    has_farewell = _has_farewell_cue(blk)
+    if any(cue in low for cue in _QUEUE_OR_META_WAIT_CUES) and not has_farewell:
+        return True
+    spoken_dur = max(0.05, blk.end_sec - blk.speech_start_sec)
+    tokens = _tokenize_speech_words(blk.text)
+    eff_words = max(int(blk.word_count), len(tokens))
+    wps = eff_words / spoken_dur
+    if not has_farewell and ((spoken_dur > 22.0 and wps < 0.65) or spoken_dur > 32.0):
+        return True
+    return False
+
+
+def protect_intro_outro(
+    blocks: list[AIEditBlock],
+    dropped_ids: dict[int, str],
+    edit_note: str = "",
+    video_duration_sec: float | None = None,
+) -> dict[int, str]:
+    """Deterministically keep the first valid opening speech block (intro/greeting/topic hook)
+    and the last valid closing speech block (unless it is a long queue/menu wait), even in STRICT mode.
+    Relaxes the intro or outro lock only when `edit_note` explicitly asks to drop/skip it.
+    Compatible with both 'cut' and 'disable' output modes.
+    """
+    protected = dict(dropped_ids)
+    speech_blocks = [b for b in blocks if b.has_speech and not b.locked_action]
+    if not speech_blocks or not protected:
+        return protected
+
+    intro_idx: int | None = None
+    if not _note_requests_section_drop(edit_note, _INTRO_NOTE_TARGETS):
+        for idx, cand in enumerate(speech_blocks[:3]):
+            if cand.speech_start_sec > 90.0:
+                break
+            if not _is_meaningful_speech_block(cand):
+                continue
+            intro_idx = idx
+            if cand.block_id in protected:
+                has_clean_retake_next = (
+                    (idx + 1) < len(speech_blocks)
+                    and _is_meaningful_speech_block(speech_blocks[idx + 1])
+                    and _is_same_take_restart(cand, speech_blocks[idx + 1], protected)
+                )
+                if not has_clean_retake_next:
+                    protected.pop(cand.block_id, None)
+            break
+
+    if len(speech_blocks) >= 2 and not _note_requests_section_drop(edit_note, _OUTRO_NOTE_TARGETS):
+        last_speech_end = speech_blocks[-1].end_sec
+        meaningful_tail_indices = [
+            idx
+            for idx in range(len(speech_blocks) - 1, max(-1, len(speech_blocks) - 4), -1)
+            if idx != intro_idx
+            and (last_speech_end - speech_blocks[idx].end_sec) <= 45.0
+            and _is_meaningful_speech_block(speech_blocks[idx])
+        ]
+        for pos, idx in enumerate(meaningful_tail_indices[:2]):
+            cand = speech_blocks[idx]
+            if (
+                video_duration_sec is not None
+                and video_duration_sec > 0.0
+                and (video_duration_sec - cand.end_sec) > 120.0
+                and not _has_farewell_cue(cand)
+            ):
+                continue
+            if _is_queue_or_meta_waiting_outro(cand):
+                continue
+            # Only fall back to second-to-last meaningful block when it carries an explicit farewell
+            if pos > 0 and not _has_farewell_cue(cand):
+                break
+            protected.pop(cand.block_id, None)
+            break
+
+    return protected
+
+
 def _finalize_selection(
     blocks: list[AIEditBlock],
     votes_by_id: dict[int, list[str | None]],
@@ -604,10 +908,12 @@ def _finalize_selection(
     windows_kept_failsafe: int,
     anomaly_windows_rejected: int,
     last_error: str = "",
+    edit_note: str = "",
 ) -> AIEditSelection:
     raw_drops = _resolve_overlap_votes(votes_by_id)
     island_drops = _apply_dialogue_island_guard(blocks, raw_drops)
-    final_drops, restored = _enforce_drop_cap(blocks, island_drops, aggressiveness)
+    bookend_drops = protect_intro_outro(blocks, island_drops, edit_note=edit_note)
+    final_drops, restored = _enforce_drop_cap(blocks, bookend_drops, aggressiveness)
     _log_ai_edit(
         f"done engine={engine} agg={aggressiveness} blocks={len(blocks)} "
         f"drops={len(final_drops)} win_ok={windows_processed}/{windows_total} "
@@ -719,6 +1025,7 @@ def select_drops_ollama(
         windows_processed=windows_processed,
         windows_kept_failsafe=windows_kept_failsafe,
         anomaly_windows_rejected=anomaly_rejected,
+        edit_note=edit_note,
     )
 
 
@@ -904,6 +1211,7 @@ def select_drops_gemini(
         windows_kept_failsafe=windows_kept_failsafe,
         anomaly_windows_rejected=anomaly_rejected,
         last_error=last_error,
+        edit_note=edit_note,
     )
 
 
@@ -1031,6 +1339,13 @@ def build_ai_edit_plan(
         )
 
     if blocks:
+        def _group_padded_start(first_blk: AIEditBlock) -> float:
+            if not first_blk.has_speech:
+                return max(0.0, first_blk.start_sec)
+            anchor_s = first_blk.speech_start_sec
+            # Preserve full reaction pre-roll when start_sec already extends earlier than (anchor_s - pad_start)
+            return max(0.0, min(first_blk.start_sec, anchor_s - pad_start))
+
         if mode == "cut":
             kept_blocks = [b for b in blocks if b.block_id not in dropped_ids]
             groups: list[list[AIEditBlock]] = []
@@ -1042,16 +1357,21 @@ def build_ai_edit_plan(
 
             prev_end = 0.0
             for idx, grp in enumerate(groups):
-                raw_s = max(0.0, grp[0].start_sec - pad_start)
-                raw_e = grp[-1].end_sec + pad_end
+                raw_s = _group_padded_start(grp[0])
+                has_speech_end = grp[-1].has_speech
+                raw_e = grp[-1].end_sec + (pad_end if has_speech_end else 0.0)
                 if duration_sec > 0:
                     raw_e = min(duration_sec, raw_e)
-                # Avoid overlapping previous clip or bleeding into next group's padding
+                # Avoid overlapping previous clip or bleeding into next group's padding/preroll
                 c_start = max(prev_end, raw_s)
                 if idx + 1 < len(groups):
-                    nxt_raw_s = max(0.0, groups[idx + 1][0].start_sec - pad_start)
+                    nxt_blk = groups[idx + 1][0]
+                    nxt_raw_s = _group_padded_start(nxt_blk)
                     if raw_e > nxt_raw_s:
-                        raw_e = 0.5 * (grp[-1].end_sec + groups[idx + 1][0].start_sec)
+                        if nxt_blk.preroll_sec > 0:
+                            raw_e = max(grp[-1].end_sec, nxt_raw_s)
+                        else:
+                            raw_e = 0.5 * (grp[-1].end_sec + nxt_blk.start_sec)
                 c_end = max(c_start, raw_e)
                 _emit_kept_clip(grp, c_start, c_end)
                 prev_end = c_end
@@ -1065,11 +1385,10 @@ def build_ai_edit_plan(
                 nonlocal cur_kept, prev_end
                 if not cur_kept:
                     return
-                has_speech_start = cur_kept[0].has_speech
                 has_speech_end = cur_kept[-1].has_speech
-                raw_s = cur_kept[0].start_sec - (pad_start if has_speech_start else 0.0)
+                raw_s = _group_padded_start(cur_kept[0])
                 raw_e = cur_kept[-1].end_sec + (pad_end if has_speech_end else 0.0)
-                c_start = max(prev_end, max(0.0, raw_s))
+                c_start = max(prev_end, raw_s)
                 c_end = raw_e
                 if duration_sec > 0:
                     c_end = min(duration_sec, c_end)
