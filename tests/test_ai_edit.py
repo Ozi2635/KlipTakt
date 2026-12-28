@@ -164,12 +164,15 @@ def test_locked_action_protected_even_when_llm_drops_it() -> None:
         return _fake_http_response(fake_body)
 
     with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
-        sel = select_drops_ollama(blocks, aggressiveness="balanced")
+        sel = select_drops_ollama(blocks, aggressiveness="balanced", vram_gb=8.0)
 
     assert 2 not in sel.dropped_ids
     assert sel.dropped_ids == {3: "filler"}
+    assert captured_payloads[0]["think"] is False
+    assert "think" not in captured_payloads[0]["options"]
     assert captured_payloads[0]["options"]["num_ctx"] == 8192
-    assert captured_payloads[0]["keep_alive"] == 0
+    assert captured_payloads[0]["keep_alive"] == "5m"
+    assert captured_payloads[-1]["keep_alive"] == 0
     assert "LOCKED: GAME ACTION" in captured_payloads[0]["messages"][1]["content"]
 
 
@@ -935,3 +938,66 @@ def test_universal_prompt_calibration_rules() -> None:
     # 4. Custom user edit note absolute priority
     assert "ABSOLUTE OVERRIDE PRIORITY" in strict_prompt
     assert "User Edit Note Absolute Priority" in strict_prompt
+
+
+def test_ai_edit_system_prompt_anti_moderator_shield() -> None:
+    low = _SYSTEM_PROMPT.lower()
+    assert "video editor" in low
+    assert "not a content moderator" in low
+    assert "disrespectful" in low
+    assert "aggressive" in low
+
+
+def test_ollama_v141_payload_hardening_think_num_ctx_keep_alive_and_strip() -> None:
+    blocks = [
+        AIEditBlock(1, 0.0, 6.0, "Giris cumlesi.", 10, locked_action=False, action_level="low", has_speech=True),
+        AIEditBlock(2, 6.5, 13.0, "Ee sey dur.", 8, locked_action=False, action_level="low", has_speech=True),
+        AIEditBlock(3, 13.5, 20.0, "Kapanis cumlesi.", 10, locked_action=False, action_level="low", has_speech=True),
+    ]
+    fake_think_resp = {
+        "message": {
+            "content": '<think>Let me analyze these blocks carefully.</think>\n{"drops": [{"id": 2, "reason": "filler"}]}'
+        }
+    }
+
+    # 1) 4 GB VRAM -> num_ctx=4096, top-level think=False, hardened sampling, <think> stripped, keep_alive=0 in finally
+    payloads_4gb: list[dict] = []
+
+    def _fake_urlopen_4gb(req, timeout=240):
+        payloads_4gb.append(json.loads(req.data.decode("utf-8")))
+        return _fake_http_response(fake_think_resp)
+
+    with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_4gb):
+        sel_4gb = select_drops_ollama(blocks, aggressiveness="balanced", model_name="qwen2.5:3b", vram_gb=4.0)
+
+    assert sel_4gb.dropped_ids == {2: "filler"}
+    assert len(payloads_4gb) == 2
+    chunk_p, unload_p = payloads_4gb[0], payloads_4gb[1]
+    assert chunk_p["think"] is False
+    assert "think" not in chunk_p["options"]
+    assert chunk_p["options"]["num_ctx"] == 4096
+    assert chunk_p["options"]["temperature"] == 0.2
+    assert chunk_p["options"]["top_p"] == 0.8
+    assert chunk_p["options"]["top_k"] == 20
+    assert chunk_p["options"]["repeat_penalty"] == 1.05
+    assert chunk_p["keep_alive"] == "5m"
+    assert unload_p["keep_alive"] == 0
+
+    # 2) 6 GB+ VRAM -> num_ctx=8192, and finally still sends keep_alive=0 even when chunk call errors
+    payloads_6gb: list[dict] = []
+
+    def _fake_urlopen_err_then_unload(req, timeout=240):
+        p = json.loads(req.data.decode("utf-8"))
+        payloads_6gb.append(p)
+        if p.get("keep_alive") != 0:
+            raise TimeoutError("simulated timeout")
+        return _fake_http_response({})
+
+    with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_err_then_unload):
+        sel_6gb = select_drops_ollama(blocks, aggressiveness="balanced", model_name="qwen3.5:4b", vram_gb=6.0)
+
+    assert sel_6gb.windows_kept_failsafe == 1
+    assert len(payloads_6gb) == 2
+    assert payloads_6gb[0]["options"]["num_ctx"] == 8192
+    assert payloads_6gb[0]["think"] is False
+    assert payloads_6gb[1]["keep_alive"] == 0

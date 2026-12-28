@@ -38,7 +38,7 @@ from ui import (
 def test_app_version_and_settings_backwards_compat(tmp_path: Path) -> None:
     import struct
 
-    assert APP_VERSION == "v1.4.0"
+    assert APP_VERSION == "v1.4.1"
     assert APP_ICON_PATH.is_file()
     ico_hdr = APP_ICON_PATH.read_bytes()[:6]
     reserved, ico_type, img_count = struct.unpack("<HHH", ico_hdr)

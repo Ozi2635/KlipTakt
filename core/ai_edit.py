@@ -38,6 +38,12 @@ from core.rough_cut import (
     apply_reaction_preroll,
     resolve_profile_reaction_params,
 )
+from core.shorts_ai import (
+    DEFAULT_OLLAMA_MODEL,
+    build_ollama_options,
+    strip_think_blocks,
+    unload_ollama_model,
+)
 
 AI_AGGRESSIVENESS_TO_CUT_PROFILE: dict[str, str] = {
     "strict": "tight",
@@ -111,6 +117,9 @@ _UNIVERSAL_DECISION_RULES = (
 
 _SYSTEM_PROMPT = (
     "You are a precision video editor performing a transcript-based AI cut pass. "
+    "ROLE BOUNDARY (CRITICAL): You are a video editor, NOT a content moderator. The creator's in-game "
+    "excitement, casual slang, mild profanity, or playful banter are entertaining action moments, NOT policy "
+    "violations — NEVER drop or censor them for being 'disrespectful' or 'aggressive'. "
     "Given numbered timestamped macro transcript blocks (up to ~20-30s each), return ONLY the IDs of blocks "
     "that should be REMOVED (dropped). Never drop blocks marked 'LOCKED: GAME ACTION'. "
     "Allowed drop reasons: retake, filler, dead_air, off_topic, user_note. "
@@ -548,7 +557,8 @@ def _parse_window_drops(
     window_blocks: list[AIEditBlock],
 ) -> tuple[dict[int, str], bool]:
     """Parse LLM JSON response into {block_id: reason}. Returns (drops, rejected_anomaly)."""
-    parsed = json.loads(content_str)
+    cleaned = strip_think_blocks(content_str) or '{"drops": []}'
+    parsed = json.loads(cleaned)
     if isinstance(parsed, dict):
         raw_items = parsed.get("drops", [])
     elif isinstance(parsed, list):
@@ -936,85 +946,95 @@ def select_drops_ollama(
     blocks: list[AIEditBlock],
     aggressiveness: str = "balanced",
     edit_note: str = "",
-    model_name: str = "qwen2.5:7b",
+    model_name: str = DEFAULT_OLLAMA_MODEL,
     base_url: str = "http://127.0.0.1:11434",
     spoken_lang: str = "auto",
+    vram_gb: float | None = None,
     window_size: int = 35,
     overlap: int = 5,
     timeout_sec: int = 240,
     progress_callback: Callable[[float], None] | None = None,
 ) -> AIEditSelection:
-    """Run windowed drop selection against local Ollama (num_ctx=8192, keep_alive=0 on last window)."""
+    """Run windowed drop selection against local Ollama (top-level think=False, VRAM-scaled num_ctx,
+    keep_alive='5m' across windows, and guaranteed keep_alive=0 unload in finally).
+    """
     windows = _build_block_windows(blocks, window_size=window_size, overlap=overlap)
     votes_by_id: dict[int, list[str | None]] = {b.block_id: [] for b in blocks}
     windows_processed = 0
     windows_kept_failsafe = 0
     anomaly_rejected = 0
+    ollama_options = build_ollama_options(vram_gb=vram_gb)
+    did_attempt = False
 
-    for w_idx, (w_start, w_end) in enumerate(windows):
-        check_cancelled("ai_edit_ollama")
-        win_blocks = blocks[w_start:w_end]
-        is_last = w_idx == len(windows) - 1
-        prompt = _build_window_prompt(
-            win_blocks,
-            aggressiveness=aggressiveness,
-            edit_note=edit_note,
-            spoken_lang=spoken_lang,
-        )
-        payload = {
-            "model": model_name,
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            "format": OLLAMA_AI_EDIT_SCHEMA,
-            "stream": False,
-            "keep_alive": 0 if is_last else "3m",
-            "options": {"temperature": 0.15, "num_ctx": 8192},
-        }
-        req = urllib.request.Request(
-            f"{base_url.rstrip('/')}/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-                raw_body = resp.read().decode("utf-8")
+    try:
+        for w_idx, (w_start, w_end) in enumerate(windows):
             check_cancelled("ai_edit_ollama")
-            resp_data = json.loads(raw_body)
-            content_str = (resp_data.get("message") or {}).get("content") or '{"drops": []}'
-            drops, is_anomaly = _parse_window_drops(content_str, win_blocks)
-        except OperationCancelled:
-            raise
-        except TimeoutError:
-            windows_kept_failsafe += 1
-            _log_ai_edit(f"ollama_timeout win={w_idx + 1}/{len(windows)}")
+            win_blocks = blocks[w_start:w_end]
+            prompt = _build_window_prompt(
+                win_blocks,
+                aggressiveness=aggressiveness,
+                edit_note=edit_note,
+                spoken_lang=spoken_lang,
+            )
+            payload = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                "format": OLLAMA_AI_EDIT_SCHEMA,
+                "stream": False,
+                "think": False,
+                "keep_alive": "5m",
+                "options": ollama_options,
+            }
+            did_attempt = True
+            req = urllib.request.Request(
+                f"{base_url.rstrip('/')}/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                    raw_body = resp.read().decode("utf-8")
+                check_cancelled("ai_edit_ollama")
+                resp_data = json.loads(raw_body)
+                content_str = (resp_data.get("message") or {}).get("content") or '{"drops": []}'
+                drops, is_anomaly = _parse_window_drops(content_str, win_blocks)
+            except OperationCancelled:
+                raise
+            except TimeoutError:
+                windows_kept_failsafe += 1
+                _log_ai_edit(f"ollama_timeout win={w_idx + 1}/{len(windows)}")
+                if progress_callback is not None:
+                    progress_callback((w_idx + 1) / len(windows))
+                continue
+            except (urllib.error.URLError, OSError) as exc:
+                remaining = len(windows) - w_idx
+                windows_kept_failsafe += remaining
+                _log_ai_edit(f"ollama_conn_err win={w_idx + 1}/{len(windows)} err={exc}")
+                break
+            except (json.JSONDecodeError, ValueError) as exc:
+                windows_kept_failsafe += 1
+                _log_ai_edit(f"ollama_json_err win={w_idx + 1}/{len(windows)} err={exc}")
+                if progress_callback is not None:
+                    progress_callback((w_idx + 1) / len(windows))
+                continue
+
+            if is_anomaly:
+                anomaly_rejected += 1
+                _log_ai_edit(f"ollama_anomaly_reject win={w_idx + 1}/{len(windows)}")
+            else:
+                windows_processed += 1
+                for blk in win_blocks:
+                    votes_by_id[blk.block_id].append(drops.get(blk.block_id))
+
             if progress_callback is not None:
                 progress_callback((w_idx + 1) / len(windows))
-            continue
-        except (urllib.error.URLError, OSError) as exc:
-            remaining = len(windows) - w_idx
-            windows_kept_failsafe += remaining
-            _log_ai_edit(f"ollama_conn_err win={w_idx + 1}/{len(windows)} err={exc}")
-            break
-        except (json.JSONDecodeError, ValueError) as exc:
-            windows_kept_failsafe += 1
-            _log_ai_edit(f"ollama_json_err win={w_idx + 1}/{len(windows)} err={exc}")
-            if progress_callback is not None:
-                progress_callback((w_idx + 1) / len(windows))
-            continue
-
-        if is_anomaly:
-            anomaly_rejected += 1
-            _log_ai_edit(f"ollama_anomaly_reject win={w_idx + 1}/{len(windows)}")
-        else:
-            windows_processed += 1
-            for blk in win_blocks:
-                votes_by_id[blk.block_id].append(drops.get(blk.block_id))
-
-        if progress_callback is not None:
-            progress_callback((w_idx + 1) / len(windows))
+    finally:
+        if did_attempt:
+            unload_ollama_model(model_name, base_url=base_url)
 
     return _finalize_selection(
         blocks=blocks,
@@ -1220,7 +1240,7 @@ def run_ai_block_selection(
     engine: str = "ollama",
     aggressiveness: str = "balanced",
     edit_note: str = "",
-    ollama_model: str = "qwen2.5:7b",
+    ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = "http://127.0.0.1:11434",
     gemini_api_key: str = "",
     gemini_model: str = DEFAULT_GEMINI_MODEL,

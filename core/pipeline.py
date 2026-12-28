@@ -115,7 +115,7 @@ class ShortsConfig:
     montage_game_profile: str = "generic"  # "generic" | "war_thunder"
     framing_mode: str = "center"  # "center" | "podcast" | "split_facecam"
     shorts_output_mode: str = "mp4_davinci"
-    ollama_model: str = "qwen2.5:7b"
+    ollama_model: str = "qwen3.5:4b"
     ollama_url: str = "http://localhost:11434"
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
@@ -1170,7 +1170,7 @@ class AIEditConfig:
     output_mode: str = "cut"  # "cut" | "disable"
     edit_note: str = ""
     ai_engine: str = "ollama"  # "ollama" | "gemini"
-    ollama_model: str = "qwen2.5:7b"
+    ollama_model: str = "qwen3.5:4b"
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
     export_format: str = "davinci"  # "davinci" | "premiere" | "both"

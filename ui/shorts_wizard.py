@@ -25,7 +25,13 @@ from PySide6.QtWidgets import (
 )
 
 from core.gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_MODEL_CHOICES
-from core.shorts_ai import check_ollama_status, detect_gpu_and_recommend, pull_ollama_model
+from core.shorts_ai import (
+    DEFAULT_OLLAMA_MODEL,
+    MIN_OLLAMA_VERSION,
+    check_ollama_status,
+    detect_gpu_and_recommend,
+    pull_ollama_model,
+)
 from ui import APP_ICON_PATH, I18n, UserSettings
 
 
@@ -146,11 +152,13 @@ class ShortsWizardDialog(QDialog):
         self.combo_ollama_model = QComboBox()
         self.combo_ollama_model.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._model_items = [
-            ("qwen2.5:3b", self.i18n.t("model_tier_4gb")),
-            ("gemma3:4b", self.i18n.t("model_tier_6gb_fast")),
-            ("qwen2.5:7b", self.i18n.t("model_tier_6gb_qual")),
-            ("gemma3:12b", self.i18n.t("model_tier_12gb_gemma")),
-            ("qwen2.5:14b", self.i18n.t("model_tier_12gb_qwen")),
+            ("qwen2.5:3b", self.i18n.t("model_tier_4gb_safe")),
+            ("qwen3:4b-instruct", self.i18n.t("model_tier_4gb_qual")),
+            ("qwen3.5:4b", self.i18n.t("model_tier_6gb_rec")),
+            ("qwen3:8b", self.i18n.t("model_tier_8gb_rec")),
+            ("qwen3.5:9b", self.i18n.t("model_tier_12gb_rec")),
+            ("qwen3:14b", self.i18n.t("model_tier_12gb_text")),
+            ("gemma4:12b", self.i18n.t("model_tier_12gb_alt")),
         ]
         for code, label in self._model_items:
             self.combo_ollama_model.addItem(label, code)
@@ -186,6 +194,13 @@ class ShortsWizardDialog(QDialog):
         action_row.addWidget(self.btn_refresh_ollama)
 
         ol_lay.addLayout(action_row)
+
+        self.ollama_version_warn_lbl = QLabel("")
+        self.ollama_version_warn_lbl.setStyleSheet("color: #FBBF24; font-size: 11.5px;")
+        self.ollama_version_warn_lbl.setWordWrap(True)
+        self.ollama_version_warn_lbl.setVisible(False)
+        ol_lay.addWidget(self.ollama_version_warn_lbl)
+
         root.addWidget(self.card_ollama)
 
         # ---------------- Option 2: Fast Mode (No AI) ----------------
@@ -283,7 +298,11 @@ class ShortsWizardDialog(QDialog):
         root.addWidget(self.card_gemini)
 
         # Restore existing selection if already configured
-        idx = self.combo_ollama_model.findData(self.settings.ollama_model)
+        cur_saved_model = (self.settings.ollama_model or DEFAULT_OLLAMA_MODEL).strip()
+        idx = self.combo_ollama_model.findData(cur_saved_model)
+        if idx < 0 and cur_saved_model:
+            self.combo_ollama_model.addItem(cur_saved_model, cur_saved_model)
+            idx = self.combo_ollama_model.findData(cur_saved_model)
         if idx >= 0:
             self.combo_ollama_model.setCurrentIndex(idx)
         self.combo_ollama_model.currentIndexChanged.connect(self._refresh_ollama_controls)
@@ -342,6 +361,7 @@ class ShortsWizardDialog(QDialog):
         self._probe_completed = False
         self.btn_ollama_link.setVisible(False)
         self.btn_pull_model.setVisible(False)
+        self.ollama_version_warn_lbl.setVisible(False)
         self.btn_refresh_ollama.setEnabled(False)
         self.ollama_status_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
         self.ollama_status_lbl.setText(self.i18n.t("ollama_checking"))
@@ -355,7 +375,27 @@ class ShortsWizardDialog(QDialog):
         self._gpu_info = gpu_info
         self._ollama_info = ollama_info
 
-        if gpu_info.get("has_nvidia"):
+        prev_selected = str(self.combo_ollama_model.currentData() or self.settings.ollama_model or DEFAULT_OLLAMA_MODEL)
+        curated_codes = {code for code, _ in self._model_items}
+        local_models = [str(m).strip() for m in (ollama_info.get("models") or []) if str(m).strip()]
+        primary = str(gpu_info.get("primary_model") or DEFAULT_OLLAMA_MODEL)
+        has_nvidia = bool(gpu_info.get("has_nvidia"))
+        rec_tag = f" ★ {self.i18n.t('badge_recommended')}"
+        installed_tag = self.i18n.t("ollama_installed_tag")
+
+        self.combo_ollama_model.blockSignals(True)
+        self.combo_ollama_model.clear()
+        for code, base_label in self._model_items:
+            txt = base_label + (rec_tag if (has_nvidia and code == primary) else "")
+            self.combo_ollama_model.addItem(txt, code)
+        for lm in local_models:
+            if lm not in curated_codes:
+                self.combo_ollama_model.addItem(f"{lm} ({installed_tag})", lm)
+        if prev_selected and self.combo_ollama_model.findData(prev_selected) < 0:
+            self.combo_ollama_model.addItem(prev_selected, prev_selected)
+        self.combo_ollama_model.blockSignals(False)
+
+        if has_nvidia:
             self.gpu_label.setText(
                 self.i18n.t(
                     "gpu_detected_fmt",
@@ -367,26 +407,34 @@ class ShortsWizardDialog(QDialog):
             self.badge_fast.setVisible(False)
             self.badge_gemini.setVisible(False)
 
-            rec_models = set(gpu_info.get("recommended_models") or [])
-            rec_tag = f" ★ {self.i18n.t('badge_recommended')}"
-            for i, (code, base_label) in enumerate(self._model_items):
-                txt = base_label + (rec_tag if code in rec_models else "")
-                self.combo_ollama_model.setItemText(i, txt)
-
-            if not self.settings.shorts_wizard_completed:
-                primary = gpu_info.get("primary_model", "qwen2.5:7b")
-                idx = self.combo_ollama_model.findData(primary)
-                if idx >= 0:
-                    self.combo_ollama_model.setCurrentIndex(idx)
-                if ollama_info.get("installed"):
-                    self.rb_ollama.setChecked(True)
+            target_model = primary if not self.settings.shorts_wizard_completed else prev_selected
+            idx = self.combo_ollama_model.findData(target_model)
+            if idx >= 0:
+                self.combo_ollama_model.setCurrentIndex(idx)
+            if not self.settings.shorts_wizard_completed and ollama_info.get("installed"):
+                self.rb_ollama.setChecked(True)
         else:
             self.gpu_label.setText(self.i18n.t("gpu_not_detected"))
             self.badge_ollama.setVisible(False)
             self.badge_fast.setVisible(True)
             self.badge_gemini.setVisible(True)
+            idx = self.combo_ollama_model.findData(prev_selected)
+            if idx >= 0:
+                self.combo_ollama_model.setCurrentIndex(idx)
             if not self.settings.shorts_wizard_completed:
                 self.rb_fast.setChecked(True)
+
+        if ollama_info.get("version_outdated"):
+            self.ollama_version_warn_lbl.setText(
+                self.i18n.t(
+                    "ollama_version_warning",
+                    version=ollama_info.get("version", ""),
+                    min_version=MIN_OLLAMA_VERSION,
+                )
+            )
+            self.ollama_version_warn_lbl.setVisible(True)
+        else:
+            self.ollama_version_warn_lbl.setVisible(False)
 
         self._refresh_ollama_controls()
         self._update_card_borders()
@@ -399,7 +447,7 @@ class ShortsWizardDialog(QDialog):
             self.btn_pull_model.setVisible(False)
             return
 
-        selected_model = str(self.combo_ollama_model.currentData() or "qwen2.5:7b")
+        selected_model = str(self.combo_ollama_model.currentData() or DEFAULT_OLLAMA_MODEL)
         installed = bool(self._ollama_info.get("installed"))
         local_models = [str(m) for m in self._ollama_info.get("models", [])]
 
@@ -428,7 +476,7 @@ class ShortsWizardDialog(QDialog):
     def _on_pull_model_clicked(self) -> None:
         if self._pull_thread is not None and self._pull_thread.isRunning():
             return
-        model_name = str(self.combo_ollama_model.currentData() or "qwen2.5:7b")
+        model_name = str(self.combo_ollama_model.currentData() or DEFAULT_OLLAMA_MODEL)
         self.btn_pull_model.setEnabled(False)
         self.btn_apply.setEnabled(False)
         self.ollama_status_lbl.setStyleSheet("color: #38BDF8; font-size: 12px;")
@@ -462,7 +510,7 @@ class ShortsWizardDialog(QDialog):
         else:
             self.settings.shorts_engine = "fast"
 
-        self.settings.ollama_model = str(self.combo_ollama_model.currentData() or "qwen2.5:7b")
+        self.settings.ollama_model = str(self.combo_ollama_model.currentData() or DEFAULT_OLLAMA_MODEL)
         self.settings.gemini_model = str(
             self.combo_gemini_model.currentData() or DEFAULT_GEMINI_MODEL
         )

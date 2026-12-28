@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -15,6 +16,17 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 
 SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def open_path_in_file_manager(path: Path | str) -> None:
+    """Open a file or folder in the OS native file manager (Windows/macOS/Linux)."""
+    target = str(path)
+    if sys.platform == "win32":
+        os.startfile(target)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", target])
+    else:
+        subprocess.Popen(["xdg-open", target])
 
 
 def get_unique_path(path: Path) -> Path:
@@ -76,8 +88,10 @@ def ensure_ffmpeg_in_path() -> tuple[str, str]:
                     return ffmpeg_bin, ffprobe_bin
 
     if not ffmpeg_bin or not ffprobe_bin:
-        raise EnvironmentError(
-            "FFmpeg / ffprobe not found on system PATH. "
+        hint = (
             "Install via kurulum.bat or 'winget install Gyan.FFmpeg'."
+            if os.name == "nt"
+            else "Install via your package manager (e.g. 'sudo apt install ffmpeg') or ./install_linux.sh."
         )
+        raise EnvironmentError(f"FFmpeg / ffprobe not found on system PATH. {hint}")
     return ffmpeg_bin, ffprobe_bin

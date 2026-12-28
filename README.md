@@ -4,7 +4,7 @@
 ![KlipTakt](docs/screenshot.png)
 
 <p align="center">
-  <strong>v1.4.0 · Open-Source Multi-Track Rough Cut, Multi-Vlog, AI Edit &amp; Vertical Shorts Engine for Desktop Creators</strong><br>
+  <strong>v1.4.1 · Open-Source Multi-Track Rough Cut, Multi-Vlog, AI Edit &amp; Vertical Shorts Engine for Desktop Creators</strong><br>
   Built with Python 3.12 · PySide6 · faster-whisper · OpenCV YuNet · FFmpeg · Ollama / Gemini / Zero-AI
 </p>
 
@@ -23,7 +23,7 @@
 
 **KlipTakt** is a minimal, privacy-first 3-tab dark-glass desktop app (`PySide6`) — **Rough Cut · AI Edit · Shorts** — that turns raw multi-hour recordings (20–40 GB+) into ready-to-edit **DaVinci Resolve / Adobe Premiere Pro timelines** and vertical **9:16 Shorts** without copying your source videos or locking you into cloud subscriptions.
 
-### Key Capabilities (`v1.4.0`)
+### Key Capabilities (`v1.4.1`)
 
 1. **Multi-Track & Multi-Clip Vlog Rough Cut Engine (`.fcpxml` & `.xml`)**
    - **Single Video & Multi-Vlog Unified Timeline**: Process a single multi-hour recording or combine multiple mixed-FPS/resolution clips end-to-end onto one unified **DaVinci Resolve (`.fcpxml` v1.9)** and/or **Adobe Premiere Pro (`.xml` XMEML v5)** timeline with capture-time / natural filename sorting, smart folder/date project naming, **Silent B-Roll protection** (`Keep Short ≤30s` / `Keep Disabled` / `Skip`, including zero-audio clips), and **Reaction Pre-Roll** (rescues silent focus/aiming moments before reactions after `≥ 8s` silence).
@@ -106,7 +106,7 @@ pytest -v
 ---
 
 <a id="türkçe"></a>
-## 🇹🇷 Türkçe Özet (`v1.4.0`)
+## 🇹🇷 Türkçe Özet (`v1.4.1`)
 
 **KlipTakt**, 20–40 GB boyutundaki çok kanallı ham kayıtları ve çoklu vlog kliplerini kopyalamadan doğrudan yerinde işleyen 3 sekmeli koyu cam HUD masaüstü uygulamasıdır (**Kaba Kurgu · AI Kurgu · Shorts**).
 
@@ -119,7 +119,7 @@ pytest -v
 ---
 
 <a id="deutsch"></a>
-## 🇩🇪 Kurzbeschreibung (`v1.4.0`, Deutsch)
+## 🇩🇪 Kurzbeschreibung (`v1.4.1`, Deutsch)
 
 **KlipTakt** ist eine schlanke Open-Source-Desktop-App (`PySide6`) mit 3-Tab-Dark-Glass-HUD (**Rohschnitt · KI-Schnitt · Shorts**) für Mehrspuraufnahmen und Multi-Clip-Vlogs ohne Dateikopie.
 
@@ -131,7 +131,7 @@ pytest -v
 ---
 
 <a id="русский"></a>
-## 🇷🇺 Краткий обзор (`v1.4.0`, Русский)
+## 🇷🇺 Краткий обзор (`v1.4.1`, Русский)
 
 **KlipTakt** — открытое настольное приложение (`PySide6`) с 3-вкладочным тёмным HUD (**Черновой · ИИ-монтаж · Shorts**) для обработки многодорожечных записей (20–40 ГБ+) и мульти-клип влогов без копирования файлов.
 
@@ -143,7 +143,7 @@ pytest -v
 ---
 
 <a id="中文"></a>
-## 🇨🇳 中文简介 (`v1.4.0`)
+## 🇨🇳 中文简介 (`v1.4.1`)
 
 **KlipTakt** 是一款轻量、开源的三标签深色毛玻璃桌面应用（`PySide6`：**粗剪 · AI 剪辑 · Shorts**），原位读取 20–40 GB+ 多音轨录屏与多片段 Vlog（零文件复制）。
 

@@ -646,3 +646,18 @@ def test_shorts_nle_xml_exports_third_discord_audio_track(tmp_path: Path) -> Non
         "Oyun",
         "Discord",
     ]
+
+
+def test_posix_xml_uris_have_no_double_slash_and_utf8_encode() -> None:
+    from pathlib import PurePosixPath
+
+    posix_video = PurePosixPath("/home/user/kayıt/test video.mp4")
+
+    pr_uri = path_to_premiere_uri(posix_video)  # type: ignore[arg-type]
+    dv_uri = path_to_fcpxml_uri(posix_video)  # type: ignore[arg-type]
+
+    assert pr_uri == "file://localhost/home/user/kay%C4%B1t/test%20video.mp4"
+    assert "file://localhost//" not in pr_uri
+
+    assert dv_uri == "file:///home/user/kay%C4%B1t/test%20video.mp4"
+    assert "file:////" not in dv_uri

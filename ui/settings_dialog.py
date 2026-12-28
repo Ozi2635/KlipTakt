@@ -31,12 +31,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core import CACHE_DIR
+from core import CACHE_DIR, open_path_in_file_manager
 from core.logging_utils import DIAG_LOG_PATH
 from core.rough_cut import CUT_PROFILES
 from ui import (
     APP_ICON_PATH,
     DEFAULT_GEMINI_UI_MODELS,
+    DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_UI_MODELS,
     WHISPER_MODEL_CHOICES,
     I18n,
@@ -358,7 +359,7 @@ class SettingsDialog(QDialog):
         self.combo_ollama_model.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         for om in DEFAULT_OLLAMA_UI_MODELS:
             self.combo_ollama_model.addItem(om, om)
-        cur_om = (self.settings.ollama_model or "qwen2.5:7b").strip()
+        cur_om = (self.settings.ollama_model or DEFAULT_OLLAMA_MODEL).strip()
         if cur_om and self.combo_ollama_model.findText(cur_om) < 0:
             self.combo_ollama_model.addItem(cur_om, cur_om)
         self.combo_ollama_model.setCurrentText(cur_om)
@@ -589,10 +590,7 @@ class SettingsDialog(QDialog):
     def _on_open_logs(self) -> None:
         log_dir = DIAG_LOG_PATH.parent
         log_dir.mkdir(parents=True, exist_ok=True)
-        if os.name == "nt":
-            os.startfile(str(log_dir))
-        else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir)))
+        open_path_in_file_manager(log_dir)
 
     def _on_browse_output(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -651,7 +649,9 @@ class SettingsDialog(QDialog):
         self.settings.ollama_url = (
             self.edit_ollama_url.text().strip().rstrip("/") or "http://127.0.0.1:11434"
         )
-        self.settings.ollama_model = self.combo_ollama_model.currentText().strip() or "qwen2.5:7b"
+        self.settings.ollama_model = (
+            self.combo_ollama_model.currentText().strip() or DEFAULT_OLLAMA_MODEL
+        )
         self.settings.gemini_api_key = self.edit_gemini_key.text().strip()
         self.settings.gemini_model = (
             self.combo_gemini_model.currentText().strip() or DEFAULT_GEMINI_UI_MODELS[0]

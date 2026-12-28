@@ -30,29 +30,29 @@ def path_to_fcpxml_uri(path: Path) -> str:
     """UTF-8 percent-encoded RFC 8089 file URI for DaVinci Resolve FCPXML v1.9.
     Supports Turkish, Cyrillic, Chinese, spaces, and special characters on Windows & POSIX.
     """
-    resolved = path.resolve()
+    resolved = path.resolve() if hasattr(path, "resolve") else path
     posix = resolved.as_posix()
-    if os.name == "nt" or (len(posix) >= 2 and posix[1] == ":"):
+    if len(posix) >= 2 and posix[1] == ":" and posix[0].isalpha():
         drive = posix[0]
         rest = posix[2:].lstrip("/")
-        encoded_rest = urllib.parse.quote(rest, safe="/", encoding="utf-8")
+        encoded_rest = urllib.parse.quote(rest, safe="/", encoding="utf-8").lstrip("/")
         return f"file:///{drive}:/{encoded_rest}"
-    encoded = urllib.parse.quote(posix.lstrip("/"), safe="/", encoding="utf-8")
+    encoded = urllib.parse.quote(posix.lstrip("/"), safe="/", encoding="utf-8").lstrip("/")
     return f"file:///{encoded}"
 
 
 def path_to_premiere_uri(path: Path) -> str:
-    """UTF-8 percent-encoded Adobe Premiere Pro XMEML v5 Windows URI (file://localhost/C%3a/...).
-    Supports Turkish, Cyrillic, Chinese, spaces, and special characters.
+    """UTF-8 percent-encoded Adobe Premiere Pro XMEML v5 file URI (Windows & POSIX).
+    Supports Turkish, Cyrillic, Chinese, spaces, and special characters without double slashes.
     """
-    resolved = path.resolve()
+    resolved = path.resolve() if hasattr(path, "resolve") else path
     posix = resolved.as_posix()
-    if os.name == "nt" or (len(posix) >= 2 and posix[1] == ":"):
+    if len(posix) >= 2 and posix[1] == ":" and posix[0].isalpha():
         drive = posix[0]
         rest = posix[2:].lstrip("/")
-        encoded_rest = urllib.parse.quote(rest, safe="/", encoding="utf-8")
+        encoded_rest = urllib.parse.quote(rest, safe="/", encoding="utf-8").lstrip("/")
         return f"file://localhost/{drive}%3a/{encoded_rest}"
-    encoded = urllib.parse.quote(posix.lstrip("/"), safe="/", encoding="utf-8")
+    encoded = urllib.parse.quote(posix.lstrip("/"), safe="/", encoding="utf-8").lstrip("/")
     return f"file://localhost/{encoded}"
 
 

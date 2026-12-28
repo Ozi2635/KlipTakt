@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 from core.transcriber import TranscriptResult, WordTimestamp
 
@@ -37,6 +39,54 @@ def contains_cjk(text: str) -> bool:
     return False
 
 
+def _select_linux_font(is_cjk: bool) -> str:
+    """Pick an installed Linux/POSIX font via fc-match or system font directories."""
+    if is_cjk:
+        return "Noto Sans CJK SC"
+
+    candidates = (
+        ("Noto Sans", "notosans"),
+        ("DejaVu Sans", "dejavusans"),
+        ("Liberation Sans", "liberationsans"),
+    )
+
+    fc_match = shutil.which("fc-match")
+    if fc_match:
+        for family, _ in candidates:
+            try:
+                res = subprocess.run(
+                    [fc_match, "-f", "%{family}", family],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=2,
+                )
+                if res.returncode == 0 and family.lower() in (res.stdout or "").lower():
+                    return family
+            except Exception:
+                break
+
+    font_dirs = [Path("/usr/share/fonts"), Path.home() / ".local" / "share" / "fonts"]
+    found_names: list[str] = []
+    for fdir in font_dirs:
+        if not fdir.is_dir():
+            continue
+        try:
+            for p in fdir.rglob("*"):
+                if p.suffix.lower() in {".ttf", ".otf", ".ttc"}:
+                    found_names.append(p.stem.lower().replace("-", "").replace("_", "").replace(" ", ""))
+        except OSError:
+            continue
+
+    if found_names:
+        for family, token in candidates:
+            if any(token in name for name in found_names):
+                return family
+
+    return "Noto Sans"
+
+
 def select_compatible_font(language: str, sample_text: str) -> str:
     """Automatically choose a CJK- or Cyrillic/Latin-capable system font so boxes (□□□) never appear."""
     is_cjk = (language or "").lower().startswith(("zh", "ja", "ko")) or contains_cjk(sample_text)
@@ -62,8 +112,8 @@ def select_compatible_font(language: str, sample_text: str) -> str:
             return "Arial"
         return "Segoe UI"
 
-    # Linux / macOS fallback
-    return "Noto Sans CJK SC" if is_cjk else "Noto Sans"
+    # Linux / POSIX fallback
+    return _select_linux_font(is_cjk=is_cjk)
 
 
 def generate_ass_subtitles(

@@ -7,7 +7,11 @@ on:
 
 jobs:
   pytest:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
 
@@ -25,4 +29,5 @@ jobs:
       - name: Run unit tests
         env:
           PYTHONPATH: .
-        run: python -m pytest -v
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q

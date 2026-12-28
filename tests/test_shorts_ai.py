@@ -313,8 +313,10 @@ def test_custom_ollama_url_used_by_shorts_and_wizard(tmp_path: Path) -> None:
                     )
                 }
             }
+        elif req.full_url.endswith("/api/version"):
+            body = {"version": "0.40.26"}
         else:
-            body = {"models": [{"name": "qwen2.5:7b"}]}
+            body = {"models": [{"name": "qwen3.5:4b"}]}
         cm.read.return_value = json.dumps(body).encode("utf-8")
         cm.__enter__.return_value = cm
         cm.__exit__.return_value = False
@@ -325,11 +327,14 @@ def test_custom_ollama_url_used_by_shorts_and_wizard(tmp_path: Path) -> None:
         mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
         mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
     ):
-        clips = select_clips_ollama(tr, model_name="qwen2.5:7b", base_url=custom_url)
+        clips = select_clips_ollama(tr, model_name="qwen3.5:4b", base_url=custom_url, vram_gb=6.0)
     assert len(clips) == 1
-    assert requested_urls == ["http://192.168.1.50:11435/api/chat"]
+    assert requested_urls == [
+        "http://192.168.1.50:11435/api/chat",
+        "http://192.168.1.50:11435/api/chat",
+    ]
 
-    # 2) check_ollama_status (used by ShortsWizardDialog) probes (192.168.1.50, 11435) and /api/tags
+    # 2) check_ollama_status (used by ShortsWizardDialog) probes (192.168.1.50, 11435), /api/tags & /api/version
     tcp_targets: list[tuple[str, int]] = []
     requested_urls.clear()
 
@@ -347,9 +352,14 @@ def test_custom_ollama_url_used_by_shorts_and_wizard(tmp_path: Path) -> None:
         status = check_ollama_status(base_url=custom_url)
 
     assert tcp_targets == [("192.168.1.50", 11435)]
-    assert requested_urls == ["http://192.168.1.50:11435/api/tags"]
+    assert requested_urls == [
+        "http://192.168.1.50:11435/api/tags",
+        "http://192.168.1.50:11435/api/version",
+    ]
     assert status["server_running"] is True
-    assert status["models"] == ["qwen2.5:7b"]
+    assert status["models"] == ["qwen3.5:4b"]
+    assert status["version"] == "0.40.26"
+    assert status["version_outdated"] is False
 
     # 3) run_shorts_pipeline forwards ShortsConfig.ollama_url to select_clips_ollama
     fake_probe = {
@@ -695,7 +705,8 @@ def test_shorts_max_clips_ui_payload_and_hardened_prompt_rules(tmp_path: Path) -
     ):
         select_clips_ollama(tr, max_clips=8)
 
-    assert len(sent_payloads) == 1
+    assert len(sent_payloads) == 2
+    assert sent_payloads[-1]["keep_alive"] == 0
     user_msg = sent_payloads[0]["messages"][1]["content"]
     assert "NO QUOTA RULE" in user_msg
     assert '{"clips": []}' in user_msg
@@ -789,3 +800,151 @@ def test_shorts_max_clips_and_tip_locale_keys_all_languages() -> None:
             assert key in data and isinstance(data[key], str) and data[key].strip(), (
                 f"Missing or empty key '{key}' in {lf.name}"
             )
+
+
+def test_vram_tier_recommendations_single_recommended_model() -> None:
+    """4 / 6 / 8 / 12 GB VRAM each produce strictly ONE ★ Recommended model (6 GB -> qwen3.5:4b)."""
+    from core.shorts_ai import recommend_ollama_for_vram
+
+    cases = [
+        (4.0, "4gb", "qwen2.5:3b"),
+        (6.0, "6gb", "qwen3.5:4b"),
+        (8.0, "8gb", "qwen3:8b"),
+        (12.0, "12gb_plus", "qwen3.5:9b"),
+    ]
+    for vram_gb, expected_tier, expected_model in cases:
+        rec = recommend_ollama_for_vram(vram_gb=vram_gb, has_nvidia=True, gpu_name="Test GPU")
+        assert rec["tier"] == expected_tier
+        assert rec["primary_model"] == expected_model
+        assert rec["recommended_models"] == [expected_model]
+        assert len(rec["recommended_models"]) == 1
+
+
+def test_ollama_version_check_outdated_vs_current() -> None:
+    """/api/version < 0.31.2 sets version_outdated=True; 0.31.2 and 0.40.26 set version_outdated=False."""
+    import socket
+    from core.shorts_ai import check_ollama_status, is_ollama_version_outdated
+
+    assert is_ollama_version_outdated("0.31.1") is True
+    assert is_ollama_version_outdated("0.20.0") is True
+    assert is_ollama_version_outdated("0.31.2") is False
+    assert is_ollama_version_outdated("0.40.26") is False
+
+    def _run_probe(version_str: str) -> dict:
+        def _fake_conn(addr, timeout=0.35):
+            cm = mock.MagicMock()
+            cm.__enter__.return_value = cm
+            cm.__exit__.return_value = False
+            return cm
+
+        def _fake_urlopen(req, timeout=1.5):
+            cm = mock.MagicMock()
+            if req.full_url.endswith("/api/version"):
+                body = {"version": version_str}
+            else:
+                body = {"models": [{"name": "qwen3.5:4b"}]}
+            cm.read.return_value = json.dumps(body).encode("utf-8")
+            cm.__enter__.return_value = cm
+            cm.__exit__.return_value = False
+            return cm
+
+        with (
+            mock.patch.object(socket, "create_connection", side_effect=_fake_conn),
+            mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+        ):
+            return check_ollama_status(base_url="http://127.0.0.1:11434")
+
+    old_status = _run_probe("0.31.1")
+    assert old_status["version"] == "0.31.1"
+    assert old_status["version_outdated"] is True
+
+    new_status = _run_probe("0.40.26")
+    assert new_status["version"] == "0.40.26"
+    assert new_status["version_outdated"] is False
+
+
+def test_shorts_ollama_payload_think_top_level_num_ctx_keep_alive_and_anti_moderator(tmp_path: Path) -> None:
+    """Verify Shorts Ollama calls send top-level think=False, VRAM num_ctx, keep_alive=0 in finally,
+    strip <think> blocks, and include the anti-moderator video-editor prompt rule.
+    """
+    from core.shorts_ai import SYSTEM_INSTRUCTION_MULTILINGUAL
+
+    low_sys = SYSTEM_INSTRUCTION_MULTILINGUAL.lower()
+    assert "video editor" in low_sys
+    assert "not a content moderator" in low_sys
+
+    tr = TranscriptResult(
+        "s.mp4",
+        45.0,
+        "tr",
+        0.99,
+        "large-v3",
+        "cpu",
+        [
+            TranscriptSegment(
+                1,
+                0.0,
+                42.0,
+                "Lan al sana dedim ve ucagi tek atista dusurdum harika bir macti!",
+                [WordTimestamp("Lan", 0.0, 41.5)],
+            )
+        ],
+    )
+    payloads: list[dict] = []
+
+    def _fake_urlopen(req, timeout=240):
+        p = json.loads(req.data.decode("utf-8"))
+        payloads.append(p)
+        cm = mock.MagicMock()
+        if p.get("keep_alive") == 0:
+            body = {}
+        else:
+            clip_json = json.dumps(
+                {
+                    "clips": [
+                        {
+                            "start": "00:00:00",
+                            "end": "00:00:42",
+                            "score": 8.8,
+                            "title": "Tek Atis!",
+                            "description": "#shorts",
+                            "reason": "Yuksek aksiyon",
+                        }
+                    ]
+                }
+            )
+            body = {"message": {"content": f"<think>internal thoughts</think>{clip_json}"}}
+        cm.read.return_value = json.dumps(body).encode("utf-8")
+        cm.__enter__.return_value = cm
+        cm.__exit__.return_value = False
+        return cm
+
+    tmp_log = tmp_path / "klipTakt.log"
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+    ):
+        clips_4gb = select_clips_ollama(tr, model_name="qwen2.5:3b", vram_gb=4.0)
+
+    assert len(clips_4gb) == 1
+    assert len(payloads) == 2
+    assert payloads[0]["think"] is False
+    assert "think" not in payloads[0]["options"]
+    assert payloads[0]["options"]["num_ctx"] == 4096
+    assert payloads[0]["options"]["temperature"] == 0.2
+    assert payloads[0]["options"]["top_p"] == 0.8
+    assert payloads[0]["options"]["top_k"] == 20
+    assert payloads[0]["options"]["repeat_penalty"] == 1.05
+    assert payloads[0]["keep_alive"] == "5m"
+    assert payloads[1]["keep_alive"] == 0
+
+    payloads.clear()
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+    ):
+        clips_6gb = select_clips_ollama(tr, model_name="qwen3.5:4b", vram_gb=6.0)
+
+    assert len(clips_6gb) == 1
+    assert payloads[0]["options"]["num_ctx"] == 8192
+    assert payloads[1]["keep_alive"] == 0

@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core import CACHE_DIR, SUPPORTED_VIDEO_EXTENSIONS
+from core import CACHE_DIR, SUPPORTED_VIDEO_EXTENSIONS, open_path_in_file_manager
 from core.cancellation import OperationCancelled, ProcessController
 from core.gemini_models import GeminiAPIError
 from core.logging_utils import DIAG_LOG_PATH, append_crash_log
@@ -2530,10 +2530,7 @@ class KlipTaktWindow(QMainWindow):
     def _open_output_folder(self) -> None:
         target = self.last_output_dir
         target.mkdir(parents=True, exist_ok=True)
-        if os.name == "nt":
-            os.startfile(str(target))
-        else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        open_path_in_file_manager(target)
 
 
 def _install_exception_hooks(app: QApplication, i18n: I18n) -> None:

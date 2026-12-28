@@ -2,6 +2,20 @@
 
 All notable changes to **KlipTakt** are documented in this file.
 
+## [v1.4.1] - 2026-12-28
+
+### ✨ Highlights (TR)
+
+- **Yeni Nesil Yerel Ollama LLM Kademeleri (Qwen 3 / 3.5)**: GPU VRAM algılaması güncel modellere taşındı ve her VRAM kademesinde tek bir net `★ Önerilen` işareti tanımlandı (`≤4 GB → qwen2.5:3b`, `6 GB → qwen3.5:4b`, `8 GB → qwen3:8b`, `10–12 GB+ → qwen3.5:9b`, alternatifler: `qwen3:4b-instruct`, `qwen3:14b`, `gemma4:12b`).
+- **Dinamik Kurulu Model Tarama (`/api/tags`) & Sürüm Uyarısı (`/api/version`)**: Kurulum sihirbazı yerel Ollama sunucusunda halihazırda kurulu diğer modelleri otomatik tarayıp seçime ekler; Ollama `< 0.31.2` ise kullanıcıyı engellemeden güncelleme uyarısı gösterir.
+- **Ollama API Sertleştirme**: Tüm AI Kurgu ve Shorts çağrılarına top-level `"think": false` + `<think>...</think>` savunma temizliği, Structured Outputs JSON Schema, VRAM'e göre sabit `num_ctx` (`≤4 GB: 4096`, `6 GB+: 8192`), kararlı sampling (`temperature: 0.2`, `top_p: 0.8`, `top_k: 20`, `repeat_penalty: 1.05`) ve `keep_alive: "5m"` + `finally` bloğunda `keep_alive: 0` VRAM boşaltma eklendi.
+- **Anti-Moderatör Prompt Kalkanı & Arayüz Düzeltmesi**: AI Kurgu ve Shorts sistem promptlarına oyun içi heyecan/argo tepkilerini politika ihlali saymama kuralı eklendi; Türkçe arayüzdeki `Ücretsiz Çevrimdışı` başlığı düzeltildi.
+
+### 🌍 English Release Notes
+
+- **Next-Gen Local Ollama Model Tiers (Qwen 3 / 3.5)**: Updated GPU VRAM recommendations with a single unambiguous `★ Recommended` badge per tier (`≤4 GB → qwen2.5:3b`, `6 GB → qwen3.5:4b`, `8 GB → qwen3:8b`, `10–12 GB+ → qwen3.5:9b`) plus dynamic locally installed model discovery via `GET /api/tags` and a non-blocking `< 0.31.2` version warning via `GET /api/version`.
+- **Ollama API Hardening & Anti-Moderator Prompt Shield**: Added top-level `"think": false` with `<think>` stripping, VRAM-aware `num_ctx` (`4096` / `8192`), deterministic sampling (`temperature: 0.2`, `top_p: 0.8`, `top_k: 20`, `repeat_penalty: 1.05`), `keep_alive: "5m"` chunk warming with `finally` `keep_alive: 0` VRAM eviction, and an anti-moderator video-editor role boundary rule for AI Edit & Shorts.
+
 ## [v1.4.0] - 2026-12-28
 
 ### ✨ Highlights (TR — GitHub Release Özeti)

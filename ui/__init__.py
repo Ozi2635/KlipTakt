@@ -12,9 +12,10 @@ from typing import Any
 from dotenv import load_dotenv
 
 from core.gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_MODEL_CHOICES
+from core.shorts_ai import DEFAULT_OLLAMA_MODEL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-APP_VERSION = "v1.4.0"
+APP_VERSION = "v1.4.1"
 APP_ICON_PATH = PROJECT_ROOT / "assets" / "kliptakt.ico"
 LOCALES_DIR = PROJECT_ROOT / "locales"
 SETTINGS_FILE = PROJECT_ROOT / "user_settings.json"
@@ -30,11 +31,13 @@ VALID_SHORTS_MAX_CLIPS: tuple[int, ...] = (3, 5, 8)
 WHISPER_MODEL_CHOICES: tuple[str, ...] = ("large-v3", "medium", "small", "base")
 DEFAULT_GEMINI_UI_MODELS: tuple[str, ...] = GEMINI_MODEL_CHOICES
 DEFAULT_OLLAMA_UI_MODELS: tuple[str, ...] = (
-    "qwen2.5:7b",
-    "gemma3:4b",
     "qwen2.5:3b",
-    "gemma3:12b",
-    "qwen2.5:14b",
+    "qwen3:4b-instruct",
+    "qwen3.5:4b",
+    "qwen3:8b",
+    "qwen3.5:9b",
+    "qwen3:14b",
+    "gemma4:12b",
 )
 
 _NON_TEXT_MODEL_TOKENS = ("image", "embedding", "aqa", "tts", "veo", "imagen", "audio")
@@ -118,7 +121,7 @@ def resolve_ai_status_badge(
         return (
             "ollama",
             "ai_badge_ollama",
-            {"model": ollama_model or "qwen2.5:7b"},
+            {"model": ollama_model or DEFAULT_OLLAMA_MODEL},
             "ai_badge_tooltip",
             {},
         )
@@ -314,7 +317,7 @@ class UserSettings:
     shorts_output_mode: str = "mp4_davinci"  # "mp4_only" | "mp4_davinci" | "mp4_premiere" | "davinci_only" | "premiere_only"
     shorts_video_encoder: str = "auto"  # "auto" | "cpu"
     shorts_max_clips: int = 5  # 3 | 5 | 8 (strict upper ceiling, default 5)
-    ollama_model: str = "qwen2.5:7b"
+    ollama_model: str = DEFAULT_OLLAMA_MODEL
     ollama_url: str = "http://127.0.0.1:11434"
     whisper_model: str = "large-v3"
     gemini_api_key: str = ""

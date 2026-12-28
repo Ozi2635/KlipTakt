@@ -33,9 +33,94 @@ from core.logging_utils import DIAG_LOG_PATH, append_diag_log
 from core.transcriber import TranscriptResult, WordTimestamp, format_hh_mm_ss
 
 OLLAMA_BASE_URL = "http://localhost:11434"
+DEFAULT_OLLAMA_MODEL: str = "qwen3.5:4b"
+MIN_OLLAMA_VERSION: str = "0.31.2"
 DEFAULT_MAX_SHORTS_CLIPS: int = 5
 VALID_MAX_SHORTS_CLIPS: tuple[int, ...] = (3, 5, 8)
 DEFAULT_MIN_SHORT_SCORE: float = 7.0
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", flags=re.IGNORECASE | re.DOTALL)
+_SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def strip_think_blocks(text: str) -> str:
+    """Remove any <think>...</think> reasoning blocks before JSON parsing (defense-in-depth)."""
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", str(text))
+    if "<think>" in cleaned.lower():
+        cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def parse_semver_tuple(version_str: str | None) -> tuple[int, int, int] | None:
+    """Parse a semantic version string such as '0.31.2' or 'v0.40.26-rc1' into (major, minor, patch)."""
+    if not version_str:
+        return None
+    m = _SEMVER_RE.search(str(version_str).strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def is_ollama_version_outdated(
+    version_str: str | None,
+    min_version: str = MIN_OLLAMA_VERSION,
+) -> bool:
+    """Return True if parsed Ollama version is strictly older than `min_version` (non-blocking)."""
+    cur = parse_semver_tuple(version_str)
+    req = parse_semver_tuple(min_version)
+    if cur is None or req is None:
+        return False
+    return cur < req
+
+
+def resolve_ollama_num_ctx(vram_gb: float | None = None) -> int:
+    """Return fixed Ollama context window: 4096 for <=4 GB VRAM, 8192 for 6 GB+ VRAM."""
+    if vram_gb is None:
+        detected_gb = float(detect_gpu_and_recommend().get("vram_gb") or 0.0)
+        eff_vram = detected_gb
+    else:
+        eff_vram = float(vram_gb)
+    return 4096 if eff_vram < 5.5 else 8192
+
+
+def build_ollama_options(vram_gb: float | None = None) -> dict[str, Any]:
+    """Build hardened Ollama sampling + fixed num_ctx options for Qwen 3 / 3.5 JSON stability."""
+    return {
+        "num_ctx": resolve_ollama_num_ctx(vram_gb=vram_gb),
+        "temperature": 0.2,
+        "top_p": 0.8,
+        "top_k": 20,
+        "repeat_penalty": 1.05,
+    }
+
+
+def unload_ollama_model(
+    model_name: str,
+    base_url: str = OLLAMA_BASE_URL,
+    timeout_sec: float = 10.0,
+) -> None:
+    """Explicitly evict the loaded model from VRAM (`keep_alive: 0`) so Whisper gets full memory."""
+    eff_base_url = normalize_ollama_url(base_url)
+    payload = {
+        "model": model_name,
+        "messages": [],
+        "stream": False,
+        "keep_alive": 0,
+    }
+    req = urllib.request.Request(
+        f"{eff_base_url}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec):
+            pass
+    except Exception:
+        pass
 
 
 def normalize_max_shorts_clips(value: Any) -> int:
@@ -153,6 +238,9 @@ def parse_timestamp_to_seconds(ts_str: Any) -> float:
 SYSTEM_INSTRUCTION_MULTILINGUAL = """\
 You are an expert vertical short-form video editor and high-retention Shorts curator.
 You will receive a timestamped transcript of a video (or a 5-minute window of a longer video).
+
+ROLE BOUNDARY (CRITICAL):
+- You are a video editor, NOT a content moderator. The creator's in-game excitement, casual slang, mild profanity, or playful banter are entertaining action moments, NOT policy violations — NEVER skip or reject them for being "disrespectful" or "aggressive".
 
 CRITICAL LANGUAGE RULE:
 - Whatever spoken language is used in the video transcript, you MUST generate `title`, `description` (with hashtags), and `reason` strictly in that EXACT SAME spoken language! Never translate them into another language.
@@ -826,12 +914,13 @@ def _parse_raw_clip_items(
 
 def select_clips_ollama(
     transcript: TranscriptResult,
-    model_name: str = "qwen2.5:7b",
+    model_name: str = DEFAULT_OLLAMA_MODEL,
     min_duration: int = 35,
     max_duration: int = 50,
     max_clips: int = DEFAULT_MAX_SHORTS_CLIPS,
     min_score: float = DEFAULT_MIN_SHORT_SCORE,
     base_url: str = OLLAMA_BASE_URL,
+    vram_gb: float | None = None,
     progress_callback: Callable[[float], None] | None = None,
     action_energy: dict[str, Any] | None = None,
     action_energy_provider: Callable[[], dict[str, Any] | None] | None = None,
@@ -872,96 +961,102 @@ def select_clips_ollama(
     last_reason = "no_valid_clips"
     spoken_lang = transcript.language or "auto"
     total_dur_str = format_hh_mm_ss(total_dur)
+    eff_base_url = normalize_ollama_url(base_url)
+    ollama_options = build_ollama_options(vram_gb=vram_gb)
 
-    for idx, (w_start, w_end) in enumerate(windows):
-        check_cancelled("shorts_ai_ollama")
-        chunk_text = transcript.format_timestamped_text(start_sec=w_start, end_sec=w_end)
-        if len(chunk_text.strip()) < 30:
+    try:
+        for idx, (w_start, w_end) in enumerate(windows):
+            check_cancelled("shorts_ai_ollama")
+            chunk_text = transcript.format_timestamped_text(start_sec=w_start, end_sec=w_end)
+            if len(chunk_text.strip()) < 30:
+                if progress_callback is not None:
+                    progress_callback((idx + 1) / len(windows))
+                continue
+
+            windows_attempted += 1
+            is_tail_window = (total_dur >= 120.0) and (w_end >= total_dur - 45.0)
+            tail_guard_note = (
+                "TAIL WINDOW WARNING: This window reaches the end of the full video. "
+                "Strictly REJECT closing wrap-ups, vehicle/topic summaries, farewells, and subscribe/comment CTAs!\n"
+                if is_tail_window
+                else ""
+            )
+            user_prompt = (
+                f"Detected spoken language code of video: {spoken_lang}\n"
+                f"REMINDER: Generate title, description, and reason strictly in the video's spoken language ({spoken_lang})!\n"
+                f"Full video duration: {total_dur_str} | Current window: {format_hh_mm_ss(w_start)} - {format_hh_mm_ss(w_end)}\n"
+                f"Target clip duration: {min_duration} - {max_duration} seconds.\n"
+                f"{tail_guard_note}"
+                "NO QUOTA RULE: Do NOT try to fill a clip count. If this window has no standalone-watchable "
+                "moment scoring >= 7.0/10, return `{\"clips\": []}`. Never select outros, summaries, CTAs, or channel meta-chat.\n\n"
+                f"Timestamped transcript:\n{chunk_text}"
+            )
+
+            payload = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_INSTRUCTION_MULTILINGUAL},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "format": OLLAMA_CLIP_JSON_SCHEMA,
+                "stream": False,
+                "think": False,
+                "keep_alive": "5m",
+                "options": ollama_options,
+            }
+
+            req = urllib.request.Request(
+                f"{eff_base_url}/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=240) as resp:
+                    raw_body = resp.read().decode("utf-8")
+                check_cancelled("shorts_ai_ollama")
+                resp_data = json.loads(raw_body)
+            except OperationCancelled:
+                raise
+            except TimeoutError:
+                last_reason = "ollama_timeout"
+                continue
+            except (urllib.error.URLError, OSError):
+                last_reason = "ollama_connection_error"
+                break
+            except json.JSONDecodeError:
+                last_reason = "llm_json_error"
+                continue
+
+            raw_content = (resp_data.get("message") or {}).get("content") or '{"clips": []}'
+            content_str = strip_think_blocks(raw_content) or '{"clips": []}'
+            try:
+                parsed_json = json.loads(content_str)
+                items = parsed_json.get("clips", []) if isinstance(parsed_json, dict) else parsed_json
+                if isinstance(items, list):
+                    windows_succeeded += 1
+                    raw_count += len(items)
+                    all_candidates.extend(
+                        _parse_raw_clip_items(
+                            items,
+                            transcript,
+                            min_duration,
+                            max_duration,
+                            window_start_sec=w_start,
+                            window_end_sec=w_end,
+                            stats=reject_stats,
+                        )
+                    )
+                else:
+                    last_reason = "llm_json_error"
+            except json.JSONDecodeError:
+                last_reason = "llm_json_error"
+
             if progress_callback is not None:
                 progress_callback((idx + 1) / len(windows))
-            continue
-
-        windows_attempted += 1
-        is_tail_window = (total_dur >= 120.0) and (w_end >= total_dur - 45.0)
-        tail_guard_note = (
-            "TAIL WINDOW WARNING: This window reaches the end of the full video. "
-            "Strictly REJECT closing wrap-ups, vehicle/topic summaries, farewells, and subscribe/comment CTAs!\n"
-            if is_tail_window
-            else ""
-        )
-        user_prompt = (
-            f"Detected spoken language code of video: {spoken_lang}\n"
-            f"REMINDER: Generate title, description, and reason strictly in the video's spoken language ({spoken_lang})!\n"
-            f"Full video duration: {total_dur_str} | Current window: {format_hh_mm_ss(w_start)} - {format_hh_mm_ss(w_end)}\n"
-            f"Target clip duration: {min_duration} - {max_duration} seconds.\n"
-            f"{tail_guard_note}"
-            "NO QUOTA RULE: Do NOT try to fill a clip count. If this window has no standalone-watchable "
-            "moment scoring >= 7.0/10, return `{\"clips\": []}`. Never select outros, summaries, CTAs, or channel meta-chat.\n\n"
-            f"Timestamped transcript:\n{chunk_text}"
-        )
-
-        is_last = idx == (len(windows) - 1)
-        payload = {
-            "model": model_name,
-            "messages": [
-                {"role": "system", "content": SYSTEM_INSTRUCTION_MULTILINGUAL},
-                {"role": "user", "content": user_prompt},
-            ],
-            "format": OLLAMA_CLIP_JSON_SCHEMA,
-            "stream": False,
-            "keep_alive": 0 if is_last else "3m",
-            "options": {"temperature": 0.25, "num_ctx": 8192},
-        }
-
-        eff_base_url = normalize_ollama_url(base_url)
-        req = urllib.request.Request(
-            f"{eff_base_url}/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=240) as resp:
-                raw_body = resp.read().decode("utf-8")
-            check_cancelled("shorts_ai_ollama")
-            resp_data = json.loads(raw_body)
-        except OperationCancelled:
-            raise
-        except TimeoutError:
-            last_reason = "ollama_timeout"
-            continue
-        except (urllib.error.URLError, OSError):
-            last_reason = "ollama_connection_error"
-            break
-        except json.JSONDecodeError:
-            last_reason = "llm_json_error"
-            continue
-
-        content_str = (resp_data.get("message") or {}).get("content") or '{"clips": []}'
-        try:
-            parsed_json = json.loads(content_str)
-            items = parsed_json.get("clips", []) if isinstance(parsed_json, dict) else parsed_json
-            if isinstance(items, list):
-                windows_succeeded += 1
-                raw_count += len(items)
-                all_candidates.extend(
-                    _parse_raw_clip_items(
-                        items,
-                        transcript,
-                        min_duration,
-                        max_duration,
-                        window_start_sec=w_start,
-                        window_end_sec=w_end,
-                        stats=reject_stats,
-                    )
-                )
-            else:
-                last_reason = "llm_json_error"
-        except json.JSONDecodeError:
-            last_reason = "llm_json_error"
-
-        if progress_callback is not None:
-            progress_callback((idx + 1) / len(windows))
+    finally:
+        if windows_attempted > 0:
+            unload_ollama_model(model_name, base_url=eff_base_url)
 
     check_cancelled("shorts_ai_ollama")
     if windows_succeeded > 0 or windows_attempted == 0:
@@ -1497,6 +1592,78 @@ def select_clips_fast_no_ai(
 # Hardware GPU/VRAM Detection & Ollama Helper Utilities for Shorts Wizard
 # ---------------------------------------------------------------------------
 
+def recommend_ollama_for_vram(
+    vram_gb: float,
+    has_nvidia: bool = True,
+    gpu_name: str | None = None,
+    vram_mb: int | None = None,
+) -> dict[str, Any]:
+    """Map detected GPU VRAM to a single clear ★ Recommended Ollama model and tier alternatives."""
+    eff_gb = round(max(0.0, float(vram_gb)), 1)
+    eff_mb = int(vram_mb) if vram_mb is not None else int(round(eff_gb * 1024))
+
+    if not has_nvidia or eff_mb < 3200 or eff_gb < 3.1:
+        return {
+            "has_nvidia": False,
+            "gpu_name": gpu_name,
+            "vram_mb": eff_mb,
+            "vram_gb": eff_gb,
+            "tier": "no_gpu",
+            "recommended_engine": "fast",
+            "recommended_models": [],
+            "tier_models": [],
+            "primary_model": "qwen2.5:3b",
+        }
+    if eff_gb < 5.5:  # 4 GB and below
+        return {
+            "has_nvidia": True,
+            "gpu_name": gpu_name,
+            "vram_mb": eff_mb,
+            "vram_gb": eff_gb,
+            "tier": "4gb",
+            "recommended_engine": "ollama",
+            "recommended_models": ["qwen2.5:3b"],
+            "tier_models": ["qwen2.5:3b", "qwen3:4b-instruct"],
+            "primary_model": "qwen2.5:3b",
+        }
+    if eff_gb < 7.5:  # 6 GB (5.5–7.4 GB)
+        return {
+            "has_nvidia": True,
+            "gpu_name": gpu_name,
+            "vram_mb": eff_mb,
+            "vram_gb": eff_gb,
+            "tier": "6gb",
+            "recommended_engine": "ollama",
+            "recommended_models": ["qwen3.5:4b"],
+            "tier_models": ["qwen3.5:4b", "qwen3:4b-instruct"],
+            "primary_model": "qwen3.5:4b",
+        }
+    if eff_gb < 9.5:  # 8 GB (7.5–9.4 GB)
+        return {
+            "has_nvidia": True,
+            "gpu_name": gpu_name,
+            "vram_mb": eff_mb,
+            "vram_gb": eff_gb,
+            "tier": "8gb",
+            "recommended_engine": "ollama",
+            "recommended_models": ["qwen3:8b"],
+            "tier_models": ["qwen3:8b", "qwen3.5:4b"],
+            "primary_model": "qwen3:8b",
+        }
+    # 10–12 GB+ (9.5 GB+)
+    return {
+        "has_nvidia": True,
+        "gpu_name": gpu_name,
+        "vram_mb": eff_mb,
+        "vram_gb": eff_gb,
+        "tier": "12gb_plus",
+        "recommended_engine": "ollama",
+        "recommended_models": ["qwen3.5:9b"],
+        "tier_models": ["qwen3.5:9b", "qwen3:14b", "gemma4:12b"],
+        "primary_model": "qwen3.5:9b",
+    }
+
+
 def detect_gpu_and_recommend() -> dict[str, Any]:
     """Read nvidia-smi in background and recommend optimal Shorts engine + Ollama model tier."""
     gpu_name: str | None = None
@@ -1530,62 +1697,12 @@ def detect_gpu_and_recommend() -> dict[str, Any]:
             pass
 
     vram_gb = round(vram_mb / 1024.0, 1) if vram_mb > 0 else 0.0
-
-    if not gpu_name or vram_mb < 3200:
-        return {
-            "has_nvidia": False,
-            "gpu_name": gpu_name,
-            "vram_mb": vram_mb,
-            "vram_gb": vram_gb,
-            "tier": "no_gpu",
-            "recommended_engine": "fast",
-            "recommended_models": [],
-            "primary_model": "qwen2.5:3b",
-        }
-    if vram_mb < 5400:  # 4 GB VRAM
-        return {
-            "has_nvidia": True,
-            "gpu_name": gpu_name,
-            "vram_mb": vram_mb,
-            "vram_gb": vram_gb,
-            "tier": "4gb",
-            "recommended_engine": "ollama",
-            "recommended_models": ["qwen2.5:3b"],
-            "primary_model": "qwen2.5:3b",
-        }
-    if vram_mb < 7400:  # 6 GB VRAM
-        return {
-            "has_nvidia": True,
-            "gpu_name": gpu_name,
-            "vram_mb": vram_mb,
-            "vram_gb": vram_gb,
-            "tier": "6gb",
-            "recommended_engine": "ollama",
-            "recommended_models": ["gemma3:4b", "qwen2.5:7b"],
-            "primary_model": "gemma3:4b",
-        }
-    if vram_mb < 11200:  # 8 GB VRAM
-        return {
-            "has_nvidia": True,
-            "gpu_name": gpu_name,
-            "vram_mb": vram_mb,
-            "vram_gb": vram_gb,
-            "tier": "8gb",
-            "recommended_engine": "ollama",
-            "recommended_models": ["qwen2.5:7b"],
-            "primary_model": "qwen2.5:7b",
-        }
-    # 12 GB+ VRAM
-    return {
-        "has_nvidia": True,
-        "gpu_name": gpu_name,
-        "vram_mb": vram_mb,
-        "vram_gb": vram_gb,
-        "tier": "12gb_plus",
-        "recommended_engine": "ollama",
-        "recommended_models": ["gemma3:12b", "qwen2.5:14b"],
-        "primary_model": "gemma3:12b",
-    }
+    return recommend_ollama_for_vram(
+        vram_gb=vram_gb,
+        has_nvidia=bool(gpu_name and vram_mb >= 3200),
+        gpu_name=gpu_name,
+        vram_mb=vram_mb,
+    )
 
 
 def find_ollama_binary() -> str | None:
@@ -1603,17 +1720,24 @@ def find_ollama_binary() -> str | None:
         for cand in candidates:
             if cand.is_file():
                 return str(cand)
+    else:
+        for posix_cand in (Path("/usr/local/bin/ollama"), Path("/usr/bin/ollama")):
+            if posix_cand.is_file():
+                return str(posix_cand)
     return None
 
 
 def check_ollama_status(base_url: str = OLLAMA_BASE_URL) -> dict[str, Any]:
-    """Check if Ollama CLI is installed, if server is running, and list installed local models."""
+    """Check if Ollama CLI is installed, if server is running, list installed local models (/api/tags),
+    and inspect server version (/api/version) for Qwen 3 / 3.5 compatibility warnings.
+    """
     import socket
     from urllib.parse import urlparse
 
     binary = find_ollama_binary()
     installed_models: list[str] = []
     server_running = False
+    ollama_version = ""
 
     eff_url = normalize_ollama_url(base_url)
     parsed = urlparse(eff_url)
@@ -1634,6 +1758,14 @@ def check_ollama_status(base_url: str = OLLAMA_BASE_URL) -> dict[str, Any]:
                 name = m.get("name")
                 if name:
                     installed_models.append(str(name))
+        try:
+            ver_req = urllib.request.Request(f"{api_root}/api/version", method="GET")
+            with urllib.request.urlopen(ver_req, timeout=1.5) as ver_resp:
+                ver_data = json.loads(ver_resp.read().decode("utf-8"))
+                if isinstance(ver_data, dict) and ver_data.get("version"):
+                    ollama_version = str(ver_data["version"]).strip()
+        except Exception:
+            pass
     except Exception:
         server_running = False
 
@@ -1642,6 +1774,8 @@ def check_ollama_status(base_url: str = OLLAMA_BASE_URL) -> dict[str, Any]:
         "binary": binary,
         "server_running": server_running,
         "models": installed_models,
+        "version": ollama_version,
+        "version_outdated": is_ollama_version_outdated(ollama_version),
     }
 
 

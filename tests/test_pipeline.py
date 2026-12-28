@@ -399,12 +399,17 @@ def test_ai_edit_pipeline_cancel_between_llm_windows(tmp_path: Path) -> None:
     ]
 
     llm_calls = 0
+    unload_calls = 0
 
     def _fake_urlopen(req, timeout=240):
-        nonlocal llm_calls
-        llm_calls += 1
-        # Trigger cancel right after window 1 completes; window 2 must never be requested
-        ctrl.cancel(stage="ai_edit_ollama")
+        nonlocal llm_calls, unload_calls
+        payload = json.loads(req.data.decode("utf-8"))
+        if payload.get("keep_alive") == 0 and not payload.get("messages"):
+            unload_calls += 1
+        else:
+            llm_calls += 1
+            # Trigger cancel right after window 1 completes; window 2 must never be requested
+            ctrl.cancel(stage="ai_edit_ollama")
         cm = mock.MagicMock()
         cm.read.return_value = json.dumps({"message": {"content": '{"drops": []}'}}).encode("utf-8")
         cm.__enter__.return_value = cm
@@ -431,6 +436,7 @@ def test_ai_edit_pipeline_cancel_between_llm_windows(tmp_path: Path) -> None:
         )
 
     assert llm_calls == 1
+    assert unload_calls == 1
     assert mock_dv.call_count == 0
     assert mock_pr.call_count == 0
     assert list(out_dir.glob("*.fcpxml")) == []
