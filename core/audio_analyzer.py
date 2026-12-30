@@ -22,6 +22,7 @@ from core.cancellation import (
     get_active_controller,
     wait_proc_cancellable,
 )
+from core.media_info import detect_is_vfr
 
 
 def _mm_ss_floor(seconds: float) -> str:
@@ -63,6 +64,7 @@ def probe_media(video_path: Path) -> dict[str, Any]:
     time_base: str | None = None
     fps_frac = Fraction(60, 1)
     nb_frames: int | None = None
+    is_vfr = False
 
     audio_streams: list[dict[str, Any]] = []
     audio_idx = 0
@@ -76,6 +78,7 @@ def probe_media(video_path: Path) -> dict[str, Any]:
             r_frame_rate = stream.get("r_frame_rate")
             avg_frame_rate = stream.get("avg_frame_rate")
             time_base = stream.get("time_base")
+            is_vfr = detect_is_vfr(r_frame_rate, avg_frame_rate)
             rate_str = r_frame_rate or avg_frame_rate or "60/1"
             if "/" in str(rate_str):
                 num_s, den_s = str(rate_str).split("/", 1)
@@ -130,6 +133,7 @@ def probe_media(video_path: Path) -> dict[str, Any]:
             "fps_den": fps_frac.denominator,
             "time_base": time_base,
             "nb_frames": nb_frames,
+            "is_vfr": is_vfr,
         },
         "ses_akislari": audio_streams,
     }

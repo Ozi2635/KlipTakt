@@ -107,6 +107,20 @@ def parse_rational_fps(
     return fb_n, fb_d, round(fb_n / max(1, fb_d), 4)
 
 
+def detect_is_vfr(
+    r_frame_rate: float | int | str | Fraction | tuple[int, int] | None,
+    avg_frame_rate: float | int | str | Fraction | tuple[int, int] | None,
+) -> bool:
+    """Return True when r_frame_rate and avg_frame_rate diverge enough to indicate VFR."""
+    r_num, _r_den, r_fps = parse_rational_fps(r_frame_rate, fallback=(0, 1))
+    a_num, _a_den, a_fps = parse_rational_fps(avg_frame_rate, fallback=(0, 1))
+    if r_num > 0 and a_num > 0:
+        rel_diff = abs(r_fps - a_fps) / max(r_fps, a_fps, 1e-6)
+        if rel_diff >= 0.03 and abs(r_fps - a_fps) >= 0.75:
+            return True
+    return False
+
+
 def _parse_iso_creation_time(raw_str: str | None) -> datetime | None:
     """Parse FFmpeg / QuickTime ISO-8601 creation_time tag into a UTC-aware datetime."""
     if not raw_str:
@@ -205,11 +219,7 @@ def probe_clip_metadata(video_path: Path | str) -> ClipMeta:
 
             r_num, r_den, r_fps = parse_rational_fps(r_rate, fallback=(0, 1))
             a_num, a_den, a_fps = parse_rational_fps(avg_rate, fallback=(0, 1))
-
-            if r_num > 0 and a_num > 0:
-                rel_diff = abs(r_fps - a_fps) / max(r_fps, a_fps, 1e-6)
-                if rel_diff >= 0.03 and abs(r_fps - a_fps) >= 0.75:
-                    is_vfr = True
+            is_vfr = detect_is_vfr(r_rate, avg_rate)
 
             # Guard against container timebase spikes (e.g. 90000/1) when avg_frame_rate is realistic
             if r_num > 0 and (r_fps <= 240.0 or a_num <= 0):

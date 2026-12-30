@@ -4,7 +4,7 @@
 ![KlipTakt](docs/screenshot.png)
 
 <p align="center">
-  <strong>v1.4.1 · Open-Source Multi-Track Rough Cut, Multi-Vlog, AI Edit &amp; Vertical Shorts Engine for Desktop Creators</strong><br>
+  <strong>v1.5.1 · Open-Source Multi-Track Rough Cut, Multi-Vlog, AI Edit &amp; Vertical Shorts Engine for Desktop Creators</strong><br>
   Built with Python 3.12 · PySide6 · faster-whisper · OpenCV YuNet · FFmpeg · Ollama / Gemini / Zero-AI
 </p>
 
@@ -23,7 +23,7 @@
 
 **KlipTakt** is a minimal, privacy-first 3-tab dark-glass desktop app (`PySide6`) — **Rough Cut · AI Edit · Shorts** — that turns raw multi-hour recordings (20–40 GB+) into ready-to-edit **DaVinci Resolve / Adobe Premiere Pro timelines** and vertical **9:16 Shorts** without copying your source videos or locking you into cloud subscriptions.
 
-### Key Capabilities (`v1.4.1`)
+### Key Capabilities (`v1.5.1`)
 
 1. **Multi-Track & Multi-Clip Vlog Rough Cut Engine (`.fcpxml` & `.xml`)**
    - **Single Video & Multi-Vlog Unified Timeline**: Process a single multi-hour recording or combine multiple mixed-FPS/resolution clips end-to-end onto one unified **DaVinci Resolve (`.fcpxml` v1.9)** and/or **Adobe Premiere Pro (`.xml` XMEML v5)** timeline with capture-time / natural filename sorting, smart folder/date project naming, **Silent B-Roll protection** (`Keep Short ≤30s` / `Keep Disabled` / `Skip`, including zero-audio clips), and **Reaction Pre-Roll** (rescues silent focus/aiming moments before reactions after `≥ 8s` silence).
@@ -82,15 +82,18 @@ KlipTakt/
 ├── tests/                  # Fast mock-based pytest unit suite (zero GPU/FFmpeg/network required)
 ├── locales/                # Full 5-language UI parity: tr.json, en.json, de.json, ru.json, zh.json
 ├── .github/workflows/      # Lightweight Windows CI workflow (ci.yml)
-├── kurulum.bat             # One-click Windows setup (Python 3.12, FFmpeg, .venv, optional CUDA libs)
-└── baslat.vbs              # Console-free silent launcher (.venv\Scripts\pythonw.exe ui\app.py)
+├── kurulum.bat             # One-click Windows setup (Python 3.12, FFmpeg, .venv, CUDA libs & KlipTakt.lnk)
+├── baslat.cmd              # Windows 11 VBScript-free fallback launcher (.venv\Scripts\pythonw.exe ui\app.py)
+├── baslat.vbs              # Legacy console-free launcher (kept for backwards compatibility)
+├── install_linux.sh        # One-click Linux setup (.venv & dependencies)
+└── run_linux.sh            # Linux launcher script
 ```
 
 ### Quick Start (Windows)
 
 1. Clone or download this repository.
-2. Double-click **`kurulum.bat`** — verifies Python 3.12, installs FFmpeg via `winget` if missing, creates `.venv`, installs dependencies, and automatically adds CUDA 12 libraries if an NVIDIA GPU is detected.
-3. Double-click **`baslat.vbs`** to launch **KlipTakt** with zero console window clutter.
+2. Double-click **`kurulum.bat`** — verifies Python 3.12, installs FFmpeg via `winget` if missing, creates `.venv`, installs dependencies, adds CUDA 12 libraries if an NVIDIA GPU is detected, and generates the **`KlipTakt.lnk`** shortcut.
+3. Double-click **`KlipTakt.lnk`** (or **`baslat.cmd`**) to launch **KlipTakt** with zero console window clutter.
 
 ### Running Tests
 
@@ -106,7 +109,7 @@ pytest -v
 ---
 
 <a id="türkçe"></a>
-## 🇹🇷 Türkçe Özet (`v1.4.1`)
+## 🇹🇷 Türkçe Özet (`v1.5.1`)
 
 **KlipTakt**, 20–40 GB boyutundaki çok kanallı ham kayıtları ve çoklu vlog kliplerini kopyalamadan doğrudan yerinde işleyen 3 sekmeli koyu cam HUD masaüstü uygulamasıdır (**Kaba Kurgu · AI Kurgu · Shorts**).
 
@@ -114,43 +117,43 @@ pytest -v
 - **AI Kurgu**: Lokal AI (**Ollama**, özel `ollama_url` destekli) veya bulut **Google Gemini** (tek kaynak otomatik yedek model geçişi + `401/403` ve tam kota koruması) ile transkript tabanlı akıllı eleme yapar. Sıfır-kayıplı **Devre Dışı Bırak** (`disabled`) modu, özel kurgu notu, agresiflik tavanları (**%30 / %50 / %70**), çok kanallı ses aksiyon koruması ve senkron NLE seçicisi sunar.
 - **Shorts (9:16, 35–50 sn)**: **Anlatım** modunda cümle sınırı koruması, kapanış/meta-sohbet filtresi, kota doldurmayan katı **`Maks. Klip` (`3 | 5 | 8`)** tavanı ve iki aşamalı CPU **YuNet ONNX** Akıllı Kadraj (`Merkez / Podcast / Facecam` — köşe kilidi histerezisi, donuk yüz/B-Roll filtresi ve sahne kesimine hizalı geçiş); **Montaj** modunda dinamik **Oyun Profili** (`Genel / War Thunder`) sunar. Canlı donanım algılamalı **GPU kodlama (`NVENC` / `AMF` / `QSV`) + çalışma anı `libx264` CPU fallback** ve 3. kanal Discord desteği içerir.
 - **Üzerine Yazma Koruması & 4 Kartlı Ayarlar**: Çıktı dosyaları eski dosyayı ezmeden otomatik numaralandırılır (`_2`, `_3`), `.cache` planları dosya parmak iziyle saklanır.
-- **Kurulum & Test**: `kurulum.bat` → `baslat.vbs`. Birim testler: `pip install -r requirements-dev.txt && pytest -v`.
+- **Kurulum & Test**: `kurulum.bat` → `KlipTakt.lnk` (veya `baslat.cmd`). Birim testler: `pip install -r requirements-dev.txt && pytest -v`.
 
 ---
 
 <a id="deutsch"></a>
-## 🇩🇪 Kurzbeschreibung (`v1.4.1`, Deutsch)
+## 🇩🇪 Kurzbeschreibung (`v1.5.1`, Deutsch)
 
 **KlipTakt** ist eine schlanke Open-Source-Desktop-App (`PySide6`) mit 3-Tab-Dark-Glass-HUD (**Rohschnitt · KI-Schnitt · Shorts**) für Mehrspuraufnahmen und Multi-Clip-Vlogs ohne Dateikopie.
 
 - **Rohschnitt & Multi-Vlog**: Vereint Einzelvideos oder mehrere Clips (automatisch nach Aufnahmezeit sortiert, inkl. **Stummem B-Roll-Schutz** `≤30s aktiv / deaktiviert / überspringen` und **Reaktions-Vorlauf** nach `≥ 8s` Stille) auf einer gemeinsamen **DaVinci Resolve (`.fcpxml`)** & **Premiere Pro (`.xml`)** Timeline — inklusive **3. Discord-Spur**, Mehr-Fenster-Spracherkennung (`faster-whisper`) und synchroner 48-kHz-WAVs.
 - **KI-Schnitt**: Transkriptbasierte Auswahl über **Ollama** (inkl. benutzerdefinierter `ollama_url`) oder **Google Gemini** (zentrale Fallback-Modellkette, sofortige `401/403`- & Kontingent-Meldungen), verlustfreier **Deaktivieren**-Modus (`disabled`), eigene Schnittnotiz, Schnittstärken (**30 % / 50 % / 70 %**) und automatischer Mehrspur-Actionschutz.
 - **Shorts (9:16)**: **Story**-Modus mit Satzgrenzen-Schutz, Outro-/Meta-Chat-Filter, strikter **`Max. Clips` (`3 | 5 | 8`)** Obergrenze und zweistufigem Offline-CPU-**YuNet-ONNX** Smart Framing (`Mitte / Podcast / Split Facecam` mit Eck-Hysterese, Standbild-Filter & Schnitt-Synchronisierung); **Montage**-Modus mit **Spielprofil** (`Allgemein / War Thunder`), GPU-Encoding (**`NVENC` / `AMF` / `QSV`** + `libx264`-Fallback), 3-Spur-Discord-Audio sowie Überschreibschutz (`_2`, `_3`).
-- **Start & Tests**: `kurulum.bat` → `baslat.vbs`. Tests: `pip install -r requirements-dev.txt && pytest -v`.
+- **Start & Tests**: `kurulum.bat` → `KlipTakt.lnk` (oder `baslat.cmd`). Tests: `pip install -r requirements-dev.txt && pytest -v`.
 
 ---
 
 <a id="русский"></a>
-## 🇷🇺 Краткий обзор (`v1.4.1`, Русский)
+## 🇷🇺 Краткий обзор (`v1.5.1`, Русский)
 
 **KlipTakt** — открытое настольное приложение (`PySide6`) с 3-вкладочным тёмным HUD (**Черновой · ИИ-монтаж · Shorts**) для обработки многодорожечных записей (20–40 ГБ+) и мульти-клип влогов без копирования файлов.
 
 - **Черновой монтаж и Мульти-Влог**: Объединяет одиночные записи или несколько клипов на едином таймлайне **DaVinci Resolve (`.fcpxml`)** и **Premiere Pro (`.xml`)** с автосортировкой по времени съёмки, **защитой тихого B-Roll** (`≤30 с оставить / серым / пропустить`, включая клипы без аудио), **предзапасом реакции** после `≥ 8 с` тишины, поддержкой **3-й дорожки Discord** и общим кэшем `faster-whisper`.
 - **ИИ-монтаж**: Умная отборка по транскрипту через локальный **Ollama** (с поддержкой пользовательского `ollama_url`) или облачный **Google Gemini** (единая цепочка резервных моделей + явные ошибки `401/403` и квоты), режим без потерь **Отключить** (`disabled`), заметка для ИИ и пороги агрессивности (**30% / 50% / 70%**).
 - **Shorts (9:16)**: Режим **Рассказ** с выравниванием по границам предложений, фильтром концовок, строгим потолком **`Макс. клипов` (`3 | 5 | 8`)** без добивки квоты и двухпроходным CPU **YuNet ONNX** Smart Framing (`Центр / Подкаст / Facecam` с гистерезисом угла и фильтром статичных лиц); режим **Монтаж** с **Профилем игры** (`Общий / War Thunder`), GPU-кодированием (**`NVENC` / `AMF` / `QSV`** + авто-fallback на `libx264`), 3-й дорожкой Discord и защитой от перезаписи (`_2`, `_3`).
-- **Запуск и тесты**: `kurulum.bat` → `baslat.vbs`. Тесты: `pip install -r requirements-dev.txt && pytest -v`.
+- **Запуск и тесты**: `kurulum.bat` → `KlipTakt.lnk` (или `baslat.cmd`). Тесты: `pip install -r requirements-dev.txt && pytest -v`.
 
 ---
 
 <a id="中文"></a>
-## 🇨🇳 中文简介 (`v1.4.1`)
+## 🇨🇳 中文简介 (`v1.5.1`)
 
 **KlipTakt** 是一款轻量、开源的三标签深色毛玻璃桌面应用（`PySide6`：**粗剪 · AI 剪辑 · Shorts**），原位读取 20–40 GB+ 多音轨录屏与多片段 Vlog（零文件复制）。
 
 - **多音轨粗剪与多片段 Vlog**：支持单长视频或多片段合并至同一 **DaVinci Resolve (`.fcpxml`)** 与 **Premiere Pro (`.xml`)** 时间线（按拍摄时间排序、智能项目命名、**静音 B-Roll 保护** `≤30秒保留 / 置灰禁用 / 跳过` 及无音轨片段安全兼容、**长静音后反应前置留白**），自动识别游戏音轨、麦克风与可选 **第 3 轨 Discord 语音** 并共享 `faster-whisper` 缓存。
 - **AI 剪辑**：支持本地 **Ollama**（支持自定义 `ollama_url`）与云端 **Google Gemini**（统一备用模型自动切换及 `401/403`、配额错误明确提示）；提供无损 **禁用片段**（`disabled`）模式、自定义剪辑备注、**30% / 50% / 70%** 剔除上限以及多音轨音频动作保护。
 - **Shorts（9:16 竖屏）**：**故事模式**具备句子边界对齐、片尾/闲聊过滤、不凑数的严格 **`最大片段数`（`3 | 5 | 8`）** 上限与双遍纯 CPU **YuNet ONNX** 智能构图（居中 / 播客 / 分屏摄像头：角落锁定迟滞、静态人脸过滤与切镜前瞻对齐）；**混剪模式**提供动态 **游戏配置**（通用 / War Thunder），支持 **GPU 硬件编码（`NVENC` / `AMF` / `QSV`）+ `libx264` CPU 回退**、第 3 轨 Discord 混音及自动编号（`_2`、`_3`）防覆盖。
-- **启动与测试**：Windows 下运行 `kurulum.bat` → `baslat.vbs`。单元测试：`pip install -r requirements-dev.txt && pytest -v`。
+- **启动与测试**：Windows 下运行 `kurulum.bat` → `KlipTakt.lnk`（或 `baslat.cmd`）。单元测试：`pip install -r requirements-dev.txt && pytest -v`。
 
 ---
 

@@ -2,20 +2,117 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = PROJECT_ROOT / ".cache"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 
+DEFAULT_CACHE_MAX_AGE_DAYS = 30
+DEFAULT_CACHE_MAX_TOTAL_BYTES = 100 * 1024 * 1024  # 100 MB
+
 SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 
 SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def prune_analysis_cache(
+    cache_dir: Path | None = None,
+    max_age_days: float | None = DEFAULT_CACHE_MAX_AGE_DAYS,
+    max_total_bytes: int | None = DEFAULT_CACHE_MAX_TOTAL_BYTES,
+    protected_paths: Sequence[Path | str] | None = None,
+    now_ts: float | None = None,
+) -> tuple[int, int]:
+    """Safely prune stale/oversized top-level *.json files inside `.cache` using age + LRU size cap.
+
+    Safety boundaries:
+    - Operates ONLY on direct top-level regular ``*.json`` files inside ``cache_dir``
+      (never follows symlinks, never enters ``thumbs/`` or subdirectories, never touches non-JSON files).
+    - Never deletes any file listed in ``protected_paths``.
+    - Returns ``(deleted_count, deleted_bytes)``.
+    """
+    target = (Path(cache_dir) if cache_dir is not None else CACHE_DIR).resolve()
+    if not target.is_dir():
+        return 0, 0
+
+    protected_norm: set[str] = set()
+    for p in protected_paths or ():
+        try:
+            protected_norm.add(os.path.normcase(str(Path(p).resolve())))
+        except OSError:
+            continue
+
+    now_sec = time.time() if now_ts is None else float(now_ts)
+    cutoff_ns: int | None = None
+    if max_age_days is not None and max_age_days >= 0:
+        cutoff_ns = int((now_sec - float(max_age_days) * 86400.0) * 1_000_000_000)
+
+    candidates: list[tuple[int, int, Path]] = []
+    protected_bytes = 0
+
+    try:
+        entries = list(target.iterdir())
+    except OSError:
+        return 0, 0
+
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.suffix.lower() != ".json":
+                continue
+            resolved = entry.resolve()
+            if resolved.parent != target:
+                continue
+            st = resolved.stat()
+        except OSError:
+            continue
+
+        norm_key = os.path.normcase(str(resolved))
+        if norm_key in protected_norm:
+            protected_bytes += st.st_size
+            continue
+        candidates.append((st.st_mtime_ns, st.st_size, resolved))
+
+    deleted_count = 0
+    deleted_bytes = 0
+    survivors: list[tuple[int, int, Path]] = []
+
+    # 1) Age-based expiration
+    for mtime_ns, size, path in candidates:
+        if cutoff_ns is not None and mtime_ns < cutoff_ns:
+            try:
+                path.unlink()
+                deleted_count += 1
+                deleted_bytes += size
+                continue
+            except OSError:
+                pass
+        survivors.append((mtime_ns, size, path))
+
+    # 2) LRU total-size enforcement (oldest mtime_ns first)
+    if max_total_bytes is not None and max_total_bytes >= 0:
+        survivors.sort(key=lambda item: (item[0], str(item[2])))
+        total_bytes = protected_bytes + sum(item[1] for item in survivors)
+        for _mtime_ns, size, path in survivors:
+            if total_bytes <= max_total_bytes:
+                break
+            try:
+                path.unlink()
+                deleted_count += 1
+                deleted_bytes += size
+                total_bytes -= size
+            except OSError:
+                continue
+
+    return deleted_count, deleted_bytes
 
 
 def open_path_in_file_manager(path: Path | str) -> None:

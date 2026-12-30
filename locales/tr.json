@@ -294,5 +294,6 @@
   "multiclip_broll_desc_skip": "Konuşma veya aksiyon içermeyen tüm sessiz klipleri zaman çizelgesinden tamamen çıkarır.",
   "rough_profile_short_relaxed": "Rahat",
   "ai_force_reanalyze_label": "Yeniden AI Analizi (Önbelleği Yoksay)",
-  "ai_force_reanalyze_tooltip": "İşaretlenmezse aynı video ve ayarlar için AI kararları önbellekten okunur; Kes/Devre Dışı ve DaVinci/Premiere geçişleri <1 sn sürer."
+  "ai_force_reanalyze_tooltip": "İşaretlenmezse aynı video ve ayarlar için AI kararları önbellekten okunur; Kes/Devre Dışı ve DaVinci/Premiere geçişleri <1 sn sürer.",
+  "vfr_warning_badge": "⚠ VFR algılandı: Uzun kayıtlarda NLE ses senkronu kayabilir (CFR önerilir)"
 }

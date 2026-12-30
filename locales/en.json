@@ -294,5 +294,6 @@
   "multiclip_broll_desc_skip": "Excludes all silent clips without speech or action from the timeline.",
   "rough_profile_short_relaxed": "Relaxed",
   "ai_force_reanalyze_label": "Re-run AI Analysis (Bypass Cache)",
-  "ai_force_reanalyze_tooltip": "When unchecked, cached AI decisions are reused for the same video and settings so Cut/Disable and DaVinci/Premiere switches finish in <1s."
+  "ai_force_reanalyze_tooltip": "When unchecked, cached AI decisions are reused for the same video and settings so Cut/Disable and DaVinci/Premiere switches finish in <1s.",
+  "vfr_warning_badge": "⚠ VFR detected: NLE audio sync may drift on long recordings (CFR recommended)"
 }

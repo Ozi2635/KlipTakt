@@ -15,7 +15,7 @@ from core.gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_MODEL_CHOICES
 from core.shorts_ai import DEFAULT_OLLAMA_MODEL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-APP_VERSION = "v1.4.1"
+APP_VERSION = "v1.5.1"
 APP_ICON_PATH = PROJECT_ROOT / "assets" / "kliptakt.ico"
 LOCALES_DIR = PROJECT_ROOT / "locales"
 SETTINGS_FILE = PROJECT_ROOT / "user_settings.json"
@@ -107,6 +107,16 @@ def normalize_shorts_max_clips(value: Any) -> int:
 def resolve_shorts_middle_card_mode(shorts_style: str | None) -> str:
     """Return 'game_profile' when Shorts mode is 'montage', otherwise 'framing'."""
     return "game_profile" if str(shorts_style or "").strip().lower() == "montage" else "framing"
+
+
+def is_probe_vfr(probe: dict[str, Any] | None) -> bool:
+    """Return True when a probe_media result flags the video stream as VFR."""
+    if not isinstance(probe, dict):
+        return False
+    video_info = probe.get("video")
+    if not isinstance(video_info, dict):
+        return False
+    return bool(video_info.get("is_vfr", False))
 
 
 def resolve_ai_status_badge(
@@ -629,6 +639,16 @@ QLabel#SoonBadge {
     border: 1px solid rgba(251, 191, 36, 0.32);
     border-radius: 6px;
     padding: 1px 6px;
+}
+
+QLabel#VfrWarnBadge {
+    font-size: 11px;
+    font-weight: 600;
+    color: #FBBF24;
+    background-color: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(251, 191, 36, 0.36);
+    border-radius: 7px;
+    padding: 3px 8px;
 }
 
 QLabel#ParamTitle {

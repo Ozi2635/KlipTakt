@@ -24,6 +24,7 @@ from ui import (
     clear_analysis_cache,
     fetch_gemini_text_models,
     get_analysis_cache_stats,
+    is_probe_vfr,
     normalize_editor_format,
     normalize_montage_game_profile,
     normalize_rough_mode,
@@ -38,7 +39,7 @@ from ui import (
 def test_app_version_and_settings_backwards_compat(tmp_path: Path) -> None:
     import struct
 
-    assert APP_VERSION == "v1.4.1"
+    assert APP_VERSION == "v1.5.1"
     assert APP_ICON_PATH.is_file()
     ico_hdr = APP_ICON_PATH.read_bytes()[:6]
     reserved, ico_type, img_count = struct.unpack("<HHH", ico_hdr)
@@ -617,3 +618,151 @@ def test_multiclip_locale_keys_present_in_all_five_languages() -> None:
             assert key in data and isinstance(data[key], str) and data[key].strip(), (
                 f"Missing or empty key '{key}' in locales/{lang}.json"
             )
+
+
+def test_vfr_warning_badge_single_and_multiclip_ui(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from core.media_info import ClipMeta
+
+    assert is_probe_vfr(None) is False
+    assert is_probe_vfr({}) is False
+    assert is_probe_vfr({"video": {"is_vfr": False}}) is False
+    assert is_probe_vfr({"video": {"is_vfr": True}}) is True
+
+    try:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.app import KlipTaktWindow
+    except ImportError:
+        return
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    settings_file = tmp_path / "user_settings.json"
+    vid = tmp_path / "shadowplay_vfr.mp4"
+    vid.write_bytes(b"0")
+
+    with mock.patch("ui.SETTINGS_FILE", settings_file):
+        UserSettings(ui_lang="tr").save()
+        win = KlipTaktWindow()
+        try:
+            assert win.lbl_vfr_warning.isHidden() is True
+            assert win.lbl_multi_vfr_warning.isHidden() is True
+
+            # Single VFR video shows non-blocking warning badge
+            win.current_video = vid
+            win._on_media_inspected(
+                str(vid),
+                {
+                    "video": {
+                        "sure_sn": 600.0,
+                        "dosya_boyutu_mb": 250.0,
+                        "cozunurluk": "1920x1080",
+                        "is_vfr": True,
+                    }
+                },
+                {"mikrofon_kanal_no": 1, "oyun_kanal_no": 1, "kanallar": [{"kanal_no": 1}]},
+                "",
+            )
+            assert win.lbl_vfr_warning.isHidden() is False
+            assert "VFR" in win.lbl_vfr_warning.text()
+            assert win.btn_start.isEnabled() is True
+
+            # Switching to CFR hides the badge
+            win._on_media_inspected(
+                str(vid),
+                {
+                    "video": {
+                        "sure_sn": 600.0,
+                        "dosya_boyutu_mb": 250.0,
+                        "cozunurluk": "1920x1080",
+                        "is_vfr": False,
+                    }
+                },
+                {"mikrofon_kanal_no": 1, "oyun_kanal_no": 1, "kanallar": [{"kanal_no": 1}]},
+                "",
+            )
+            assert win.lbl_vfr_warning.isHidden() is True
+
+            # Clear video also hides the badge
+            win.lbl_vfr_warning.setVisible(True)
+            win._clear_video()
+            assert win.lbl_vfr_warning.isHidden() is True
+
+            # Multi-clip summary card displays VFR warning when any clip has is_vfr=True
+            c_cfr = ClipMeta(
+                path=tmp_path / "a.mp4",
+                filename="a.mp4",
+                duration_sec=10.0,
+                width=1920,
+                height=1080,
+                fps=60.0,
+                fps_num=60,
+                fps_den=1,
+                audio_track_count=1,
+                creation_time=datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc),
+                creation_time_source="metadata",
+                is_vfr=False,
+            )
+            c_vfr = ClipMeta(
+                path=tmp_path / "b.mp4",
+                filename="b.mp4",
+                duration_sec=15.0,
+                width=1920,
+                height=1080,
+                fps=60.0,
+                fps_num=60,
+                fps_den=1,
+                audio_track_count=1,
+                creation_time=datetime(2026, 1, 1, 10, 1, 0, tzinfo=timezone.utc),
+                creation_time_source="metadata",
+                is_vfr=True,
+            )
+            win.multi_clips = [c_cfr, c_vfr]
+            win._refresh_multi_summary_card()
+            assert win.lbl_multi_vfr_warning.isHidden() is False
+
+            win.multi_clips = [c_cfr]
+            win._refresh_multi_summary_card()
+            assert win.lbl_multi_vfr_warning.isHidden() is True
+
+            win.multi_clips = [c_vfr]
+            win._refresh_multi_summary_card()
+            win._clear_multi_clips()
+            assert win.lbl_multi_vfr_warning.isHidden() is True
+        finally:
+            win.close()
+
+
+def test_win11_launcher_scripts_and_version_sync() -> None:
+    root = Path(__file__).resolve().parent.parent
+
+    baslat_cmd = root / "baslat.cmd"
+    assert baslat_cmd.is_file()
+    cmd_txt = baslat_cmd.read_text(encoding="utf-8")
+    assert ".venv\\Scripts\\pythonw.exe" in cmd_txt
+    assert "ui\\app.py" in cmd_txt
+    assert "wscript" not in cmd_txt.lower()
+    assert ".vbs" not in cmd_txt.lower()
+
+    kurulum_bat = (root / "kurulum.bat").read_text(encoding="utf-8")
+    assert "KlipTakt.lnk" in kurulum_bat
+    assert ".venv\\Scripts\\pythonw.exe" in kurulum_bat
+    assert "ui\\app.py" in kurulum_bat
+    assert "assets\\kliptakt.ico" in kurulum_bat
+    assert "baslat.cmd" in kurulum_bat
+    assert "pyinstaller" not in kurulum_bat.lower()
+
+    # Linux scripts preserved intact
+    assert (root / "install_linux.sh").is_file()
+    assert (root / "run_linux.sh").is_file()
+
+    # Version sync across app docstring and ROADMAP.txt
+    app_head = (root / "ui" / "app.py").read_text(encoding="utf-8")[:400]
+    assert "v1.5.1" in app_head
+    roadmap = root / "ROADMAP.txt"
+    if roadmap.is_file():
+        assert "v1.5.1" in roadmap.read_text(encoding="utf-8")

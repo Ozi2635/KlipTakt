@@ -2,6 +2,23 @@
 
 All notable changes to **KlipTakt** are documented in this file.
 
+## [v1.5.1] - 2026-12-30
+
+### ✨ Highlights (TR)
+
+- **Bağıl (Adaptive) Oyun Ses Aksiyon Algılama**: `core/audio_analyzer.py` içindeki sabit `-30/-36/-26 dBFS` mutlak tavan kilitleri kaldırılıp kanalın kendi aktif tabanına ve dinamik aralığına göre tamamen bağıl aksiyon tespiti eklendi; kısık OBS oyun kanallarında da çatışma pikleri güvenle yakalanırken ölü/boş kanallarda gürültü eleniyor ve `core/ai_edit.py` tek kaynağa bağlandı.
+- **AI Kurgu `%85` Pencere Anomali Soft-Cap & LLM Seçim Önbelleği**: Geçerli AI yanıtlarında pencere eleme oranı `%85`'i aştığında tüm kesimleri sıfırlamak yerine deterministik öncelik sırasıyla `%78`'e yumuşak geri yükleme uygulanıyor. Sağlıklı `AIEditSelection` kararları `.cache` altında saklanarak `Sıkı Kes ↔ Devre Dışı Bırak` ve `DaVinci ↔ Premiere` geçişleri `<1 sn` sürer; isteğe bağlı **"Yeniden AI Analizi"** seçeneği eklendi.
+- **Whisper Halüsinasyon Filtresi**: Latin hedefli transkriptlerde yabancı alfabe (CJK/İbranice/Yunanca/Arapça/Kiril) bozulmalarını, sıfır süreli tekrar döngülerini ve aşırı düşük olasılıklı nefes/klavye hayalet segmentlerini eler (`"half hp"`, `"nice"` gibi İngilizce oyun terimlerini korur).
+- **Shorts `-14 LUFS`, Senkron NLE `.srt` & Kesilmiş Hafif 48 kHz WAV**: Shorts ses çıkışlarına OBS dengesini bozmadan `-14 LUFS` (`loudnorm`) eklendi; tüm NLE Shorts Anlatım modlarında (`davinci_only` ve `premiere_only` dahil) XML yanına otomatik `.srt` üretiliyor ve Shorts XML'leri tüm saatlik kayıt yerine yalnızca klip aralığını kapsayan kesilmiş hafif WAV dosyalarıyla kare hassasiyetinde hizalanıyor.
+- **Altyapı Hijyeni, VFR Rozeti & Windows 11 Başlatıcısı**: `logs/klipTakt.log` için `RotatingFileHandler` (`2 MB × 2`), `tests/conftest.py` ile tam `pytest` log izolasyonu, açılışta `.cache` otomatik LRU temizliği (`30 gün / 100 MB`), tekli/çoklu dosya kartında engellemeyen VFR uyarı rozeti ve `kurulum.bat` sonunda oluşturulan VBScript'siz `KlipTakt.lnk` + `baslat.cmd` başlatıcısı eklendi.
+
+### 🌍 English Release Notes
+
+- **Adaptive Relative Audio Action Detection & Hallucination Filter**: Replaced fixed absolute dBFS floors with channel-relative active-baseline peak/transient thresholds (single source of truth shared with AI Edit) and added a deterministic Whisper hallucination filter for foreign-script noise, zero-duration repetition loops, and ultra-low-confidence breath ghosts while preserving English gaming callouts.
+- **AI Edit 85% Window Soft-Cap & Deterministic LLM Selection Cache**: Valid LLM windows exceeding 85% drop ratio now deterministically soft-cap back to 78% via `_restore_priority` instead of discarding all window cuts. Healthy `AIEditSelection` results are cached under `.cache` for `<1s` `Cut ↔ Disable` and `DaVinci ↔ Premiere` switching, with a UI **Re-run AI Analysis** override checkbox.
+- **Shorts `-14 LUFS`, Companion NLE `.srt`, & Trimmed Auxiliary WAVs**: Added `-14 LUFS` `loudnorm` without sidechain ducking, automatic companion `.srt` generation across all Shorts Story NLE modes (including `davinci_only`/`premiere_only`), and frame-accurate trimmed `[min_start, max_end]` 48 kHz auxiliary WAVs for DaVinci FCPXML v1.9 and Premiere XMEML v5.
+- **Maintenance Hygiene, VFR Warning Badge & Win11 Launcher**: Added `RotatingFileHandler` (`2 MB × 2`), automatic `pytest` log isolation (`tests/conftest.py`), startup `.cache` LRU pruning (`30 days / 100 MB`), non-blocking VFR warning badges in single & multi-clip file cards, and VBScript-free `KlipTakt.lnk` + `baslat.cmd` Windows 11 launchers in `kurulum.bat`.
+
 ## [v1.4.1] - 2026-12-28
 
 ### ✨ Highlights (TR)

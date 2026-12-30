@@ -1,8 +1,9 @@
-"""KlipTakt — Minimal Dark-Glass HUD Desktop Application (PySide6).
+"""KlipTakt (v1.5.1) — Minimal Dark-Glass HUD Desktop Application (PySide6).
 Strictly 3 clean blocks:
-1) Top Bar: 'KlipTakt' brand on left, neon-bordered 2-mode switch ('Rough Cut' | 'Shorts') in center, '⚙' on right
+1) Top Bar: 'KlipTakt' brand + version badge on left, neon-bordered 3-mode switch
+   ('Rough Cut' | 'AI Edit' | 'Shorts') in center, language/AI status pills & '⚙' on right
 2) Center Area: Dashed drag-and-drop / file picker (never copies 20-40 GB videos, reads path in-place);
-   shows compact file card (thumbnail, name, duration, ×) + clickable 1-line audio track summary in Rough Cut mode
+   shows compact file card (thumbnail, name, duration, VFR warning badge, ×) + clickable audio track strip
 3) Bottom Area: Purple-turquoise gradient '▶ START' button + 1-line mode info; smoothly morphs into
    non-blocking QThread live progress bar during processing, and summary + 'Open Output Folder' when done.
 """
@@ -48,10 +49,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core import CACHE_DIR, SUPPORTED_VIDEO_EXTENSIONS, open_path_in_file_manager
+from core import (
+    CACHE_DIR,
+    SUPPORTED_VIDEO_EXTENSIONS,
+    open_path_in_file_manager,
+    prune_analysis_cache,
+)
 from core.cancellation import OperationCancelled, ProcessController
 from core.gemini_models import GeminiAPIError
-from core.logging_utils import DIAG_LOG_PATH, append_crash_log
+from core.logging_utils import append_crash_log, get_diag_log_path
 from core.audio_analyzer import (
     detect_audio_tracks,
     extract_thumbnail,
@@ -81,6 +87,7 @@ from ui import (
     DARK_GLASS_QSS,
     I18n,
     UserSettings,
+    is_probe_vfr,
     normalize_editor_format,
     normalize_montage_game_profile,
     normalize_multiclip_broll_mode,
@@ -781,6 +788,12 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_file_duration = QLabel()
         self.lbl_file_duration.setStyleSheet("font-size: 12px; color: #94A3B8;")
         meta_lay.addWidget(self.lbl_file_duration)
+
+        self.lbl_vfr_warning = QLabel()
+        self.lbl_vfr_warning.setObjectName("VfrWarnBadge")
+        self.lbl_vfr_warning.setWordWrap(True)
+        self.lbl_vfr_warning.setVisible(False)
+        meta_lay.addWidget(self.lbl_vfr_warning)
         meta_lay.addStretch(1)
         top_file_row.addLayout(meta_lay, 1)
 
@@ -856,6 +869,12 @@ class KlipTaktWindow(QMainWindow):
         mp_badge_row.addWidget(self.lbl_multi_mixed_badge)
         mp_badge_row.addStretch(1)
         mp_info.addLayout(mp_badge_row)
+
+        self.lbl_multi_vfr_warning = QLabel()
+        self.lbl_multi_vfr_warning.setObjectName("VfrWarnBadge")
+        self.lbl_multi_vfr_warning.setWordWrap(True)
+        self.lbl_multi_vfr_warning.setVisible(False)
+        mp_info.addWidget(self.lbl_multi_vfr_warning)
         mp_top.addLayout(mp_info, 1)
 
         self.btn_multi_clear = QPushButton("×")
@@ -1403,6 +1422,8 @@ class KlipTaktWindow(QMainWindow):
         self.btn_track_summary.setText(self.i18n.t("btn_map_audio_tracks"))
         self.btn_track_summary.setToolTip(self.i18n.t("track_summary_tooltip"))
         self.lbl_multi_mixed_badge.setText(self.i18n.t("multiclip_mixed_format_badge"))
+        self.lbl_vfr_warning.setText(self.i18n.t("vfr_warning_badge"))
+        self.lbl_multi_vfr_warning.setText(self.i18n.t("vfr_warning_badge"))
         self.btn_multi_add.setText(self.i18n.t("multiclip_btn_add_clips"))
         self.btn_multi_order.setText(self.i18n.t("multiclip_btn_order_format"))
         self.btn_multi_clear.setToolTip(self.i18n.t("remove_file_tooltip"))
@@ -1832,6 +1853,9 @@ class KlipTaktWindow(QMainWindow):
         unique_res = {(c.width, c.height) for c in self.multi_clips}
         unique_fps = {round(c.fps, 2) for c in self.multi_clips}
         self.lbl_multi_mixed_badge.setVisible(len(unique_res) > 1 or len(unique_fps) > 1)
+        self.lbl_multi_vfr_warning.setVisible(
+            any(bool(getattr(c, "is_vfr", False)) for c in self.multi_clips)
+        )
         self.btn_multi_order.setEnabled(len(self.multi_clips) >= 1)
 
     def _browse_video(self) -> None:
@@ -1915,6 +1939,7 @@ class KlipTaktWindow(QMainWindow):
             self.multi_user_customized_name = False
         self.lbl_multi_summary.setText(self.i18n.t("probing_multiclip", count=len(paths)))
         self.lbl_multi_mixed_badge.setVisible(False)
+        self.lbl_multi_vfr_warning.setVisible(False)
         self.btn_multi_order.setEnabled(False)
         self.drop_zone.set_has_file(True)
         self.center_stack.setCurrentIndex(2)
@@ -1997,6 +2022,7 @@ class KlipTaktWindow(QMainWindow):
         self.multi_user_customized_format = False
         self.multi_project_name = ""
         self.multi_user_customized_name = False
+        self.lbl_multi_vfr_warning.setVisible(False)
         self._sync_media_card_page()
         self.bottom_stack.setCurrentIndex(0)
 
@@ -2031,6 +2057,7 @@ class KlipTaktWindow(QMainWindow):
         size_mb = path.stat().st_size / (1024 * 1024)
         self.lbl_file_name.setText(path.name)
         self.lbl_file_duration.setText(_format_file_size(size_mb))
+        self.lbl_vfr_warning.setVisible(False)
         self.lbl_thumb.setPixmap(QPixmap())
         self.lbl_thumb.setText("▶")
 
@@ -2068,6 +2095,7 @@ class KlipTaktWindow(QMainWindow):
         size_str = _format_file_size(float(v_info.get("dosya_boyutu_mb", 0.0)))
         res_str = v_info.get("cozunurluk") or ""
         self.lbl_file_duration.setText(f"{dur_str}  ·  {res_str}  ·  {size_str}")
+        self.lbl_vfr_warning.setVisible(is_probe_vfr(probe))
 
         if thumb_path and Path(thumb_path).is_file():
             pix = QPixmap(thumb_path)
@@ -2084,6 +2112,7 @@ class KlipTaktWindow(QMainWindow):
         self._refresh_all_param_cards()
 
     def _on_inspect_failed(self, err: str) -> None:
+        self.lbl_vfr_warning.setVisible(False)
         self.lbl_audio_strip_value.setText(self.i18n.t("audio_strip_single"))
         self.btn_track_summary.setEnabled(False)
         self._refresh_all_param_cards()
@@ -2284,6 +2313,7 @@ class KlipTaktWindow(QMainWindow):
         self.game_track_no = None
         self.secondary_speech_track_no = None
         self.chk_ai_force_reanalyze.setChecked(False)
+        self.lbl_vfr_warning.setVisible(False)
         self.drop_zone.set_has_file(False)
         self.center_stack.setCurrentIndex(0)
         self.bottom_stack.setCurrentIndex(0)
@@ -2568,7 +2598,7 @@ def _install_exception_hooks(app: QApplication, i18n: I18n) -> None:
                 QMessageBox.critical(
                     None,
                     i18n.t("error_title"),
-                    i18n.t("error_unexpected_crash", log_path=str(DIAG_LOG_PATH)),
+                    i18n.t("error_unexpected_crash", log_path=str(get_diag_log_path())),
                 )
         except Exception:
             pass
@@ -2592,10 +2622,15 @@ def main() -> int:
             import ctypes
 
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "Ozi2635.KlipTakt.Desktop.1.4"
+                "Ozi2635.KlipTakt.Desktop.1.5.1"
             )
         except Exception:
             pass
+
+    try:
+        prune_analysis_cache(CACHE_DIR)
+    except Exception:
+        pass
 
     app = QApplication(sys.argv)
     app.setApplicationName("KlipTakt")

@@ -64,6 +64,7 @@ ffplay.exe
 *.dll
 
 # OS / IDE artifacts
+KlipTakt.lnk
 .DS_Store
 Thumbs.db
 .vscode/

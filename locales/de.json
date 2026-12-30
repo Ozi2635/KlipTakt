@@ -294,5 +294,6 @@
   "multiclip_broll_desc_skip": "Entfernt alle stummen Clips ohne Sprache oder Action vollständig aus der Timeline.",
   "rough_profile_short_relaxed": "Entspannt",
   "ai_force_reanalyze_label": "KI-Analyse neu ausführen (Cache umgehen)",
-  "ai_force_reanalyze_tooltip": "Wenn deaktiviert, werden gespeicherte KI-Entscheidungen für dasselbe Video wiederverwendet; Wechsel zwischen Schnitt/Deaktivieren und DaVinci/Premiere dauern <1 Sek."
+  "ai_force_reanalyze_tooltip": "Wenn deaktiviert, werden gespeicherte KI-Entscheidungen für dasselbe Video wiederverwendet; Wechsel zwischen Schnitt/Deaktivieren und DaVinci/Premiere dauern <1 Sek.",
+  "vfr_warning_badge": "⚠ VFR erkannt: Bei langen Aufnahmen kann der NLE-Ton asynchron werden (CFR empfohlen)"
 }

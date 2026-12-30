@@ -294,5 +294,6 @@
   "multiclip_broll_desc_skip": "将所有无语音或动作的静音片段从时间线中完全剔除。",
   "rough_profile_short_relaxed": "宽松",
   "ai_force_reanalyze_label": "重新执行 AI 分析（忽略缓存）",
-  "ai_force_reanalyze_tooltip": "未勾选时，相同视频和参数将直接复用缓存的 AI 决策；切换硬剪/禁用或 DaVinci/Premiere 仅需 <1 秒。"
+  "ai_force_reanalyze_tooltip": "未勾选时，相同视频和参数将直接复用缓存的 AI 决策；切换硬剪/禁用或 DaVinci/Premiere 仅需 <1 秒。",
+  "vfr_warning_badge": "⚠ 检测到可变帧率 (VFR)：长时间录制可能在剪辑软件中出现音画不同步（建议使用 CFR）"
 }

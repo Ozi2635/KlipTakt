@@ -77,15 +77,26 @@ if errorlevel 1 goto :no_gpu
 echo [BILGI] NVIDIA GPU algilandi. CUDA kutuphaneleri kuruluyor...
 ".venv\Scripts\pip.exe" install nvidia-cublas-cu12 nvidia-cudnn-cu12
 if errorlevel 1 echo [UYARI] CUDA paketleri kurulamadi, uygulama CPU modunda calisabilir.
-goto :done
+goto :shortcut_step
 
 :no_gpu
 echo [BILGI] NVIDIA GPU algilanmadi, CPU modu ile devam edilecek.
 
+:: 6. Windows 11 uyumlu kisayol (KlipTakt.lnk) olusturma
+:shortcut_step
+set "KLIPTAKT_ROOT=%CD%"
+echo [BILGI] Windows kisayolu olusturuluyor: KlipTakt.lnk ...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$root = $env:KLIPTAKT_ROOT; $q = [char]34; $ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut((Join-Path $root 'KlipTakt.lnk')); $sc.TargetPath = Join-Path $root '.venv\Scripts\pythonw.exe'; $sc.Arguments = $q + (Join-Path $root 'ui\app.py') + $q; $sc.WorkingDirectory = $root; $ico = Join-Path $root 'assets\kliptakt.ico'; if (Test-Path $ico) { $sc.IconLocation = $ico + ',0' }; $sc.Description = 'KlipTakt'; $sc.Save()"
+if errorlevel 1 (
+    echo [UYARI] KlipTakt.lnk olusturulamadi; uygulamayi baslat.cmd ile acabilirsiniz.
+) else (
+    echo [OK] KlipTakt.lnk olusturuldu.
+)
+
 :done
 echo.
 echo ====================================================================
-echo   Kurulum tamamlandi! Uygulamayi baslat.vbs ile acabilirsiniz.
+echo   Kurulum tamamlandi! Uygulamayi KlipTakt.lnk veya baslat.cmd ile acabilirsiniz.
 echo ====================================================================
 pause
 exit /b 0
