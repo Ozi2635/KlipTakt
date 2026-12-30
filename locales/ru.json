@@ -292,5 +292,7 @@
   "multiclip_broll_desc_keep_short": "Сохраняет тихие B-Roll клипы ≤30 с активными на своём месте; более длинные пустые записи пропускаются.",
   "multiclip_broll_desc_disable_short": "Оставляет тихие B-Roll клипы ≤30 с отключёнными (серыми) на таймлайне для быстрого включения в NLE.",
   "multiclip_broll_desc_skip": "Полностью исключает из таймлайна все тихие клипы без речи и экшена.",
-  "rough_profile_short_relaxed": "Мягкий"
+  "rough_profile_short_relaxed": "Мягкий",
+  "ai_force_reanalyze_label": "Повторить ИИ-анализ (без кэша)",
+  "ai_force_reanalyze_tooltip": "Если не отмечено, сохранённые решения ИИ переиспользуются для того же видео; переключение Резать/Отключить и DaVinci/Premiere занимает <1 с."
 }

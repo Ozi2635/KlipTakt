@@ -28,7 +28,10 @@ from core.ai_edit import (
     _resolve_overlap_votes,
     build_ai_edit_blocks,
     build_ai_edit_plan,
+    build_ai_selection_cache_path,
+    load_ai_selection_cache,
     protect_intro_outro,
+    save_ai_selection_cache,
     select_drops_gemini,
     select_drops_ollama,
 )
@@ -1180,3 +1183,75 @@ def test_ai_edit_blocks_filter_whisper_hallucinations(tmp_path: Path) -> None:
     blocks = build_ai_edit_blocks(analysis)
     assert len(blocks) == 1
     assert "Merhaba half hp" in blocks[0].text
+
+
+def test_ai_selection_cache_key_roundtrip_failsafe_and_corruption(tmp_path: Path) -> None:
+    vid = tmp_path / "rec.mov"
+    vid.write_bytes(b"video-bytes-v1")
+    cdir = tmp_path / "cache"
+
+    base_kwargs = dict(
+        video_path=vid,
+        whisper_lang="tr:tr",
+        whisper_model="large-v3",
+        ai_engine="ollama",
+        ai_model="qwen3.5:4b",
+        aggressiveness="balanced",
+        edit_note="Girişi koru",
+        mic_track=2,
+        game_track=1,
+        secondary_speech_track=None,
+        cache_dir=cdir,
+    )
+    p_base = build_ai_selection_cache_path(**base_kwargs)
+    assert p_base == build_ai_selection_cache_path(**base_kwargs)
+    assert p_base.name.startswith("ai_selection_") and p_base.suffix == ".json"
+
+    # Changing any semantic parameter yields a distinct cache path
+    assert build_ai_selection_cache_path(**{**base_kwargs, "aggressiveness": "strict"}) != p_base
+    assert build_ai_selection_cache_path(**{**base_kwargs, "edit_note": "Başka not"}) != p_base
+    assert build_ai_selection_cache_path(**{**base_kwargs, "ai_model": "qwen3:8b"}) != p_base
+    assert build_ai_selection_cache_path(**{**base_kwargs, "ai_engine": "gemini"}) != p_base
+    assert build_ai_selection_cache_path(**{**base_kwargs, "whisper_model": "medium"}) != p_base
+    assert build_ai_selection_cache_path(**{**base_kwargs, "whisper_lang": "en:en"}) != p_base
+    assert build_ai_selection_cache_path(**{**base_kwargs, "secondary_speech_track": 3}) != p_base
+
+    # Round-trip healthy selection (preserving Paket A soft-cap telemetry + raw_start_sec)
+    healthy = AIEditSelection(
+        blocks=[
+            AIEditBlock(1, 2.0, 8.0, "Giris.", 4, action_level="mid", speaker_source="mic", raw_start_sec=6.0),
+            AIEditBlock(2, 9.0, 15.0, "Eh sey.", 3, locked_action=False, action_level="low"),
+        ],
+        dropped_ids={2: "filler"},
+        windows_total=1,
+        windows_processed=1,
+        windows_kept_failsafe=0,
+        anomaly_windows_rejected=0,
+        window_soft_capped_count=1,
+        capped_restored_count=0,
+        engine="ollama",
+    )
+    assert save_ai_selection_cache(healthy, p_base) is True
+    loaded = load_ai_selection_cache(p_base)
+    assert loaded is not None
+    assert loaded.dropped_ids == {2: "filler"}
+    assert loaded.window_soft_capped_count == 1
+    assert loaded.blocks[0].raw_start_sec == 6.0
+    assert loaded.blocks[0].speaker_source == "mic"
+
+    # Failsafe / 0-processed selections MUST NOT be cached
+    p_bad = cdir / "ai_selection_bad.json"
+    failsafe_sel = AIEditSelection(blocks=healthy.blocks, windows_total=2, windows_processed=1, windows_kept_failsafe=1)
+    zero_ok_sel = AIEditSelection(blocks=healthy.blocks, windows_total=2, windows_processed=0, windows_kept_failsafe=0)
+    assert save_ai_selection_cache(failsafe_sel, p_bad) is False
+    assert save_ai_selection_cache(zero_ok_sel, p_bad) is False
+    assert not p_bad.exists()
+
+    # Corrupted JSON cache returns None safely
+    p_corrupt = cdir / "ai_selection_corrupt.json"
+    p_corrupt.write_text("{broken json", encoding="utf-8")
+    assert load_ai_selection_cache(p_corrupt) is None
+
+    # Changing video size invalidates cache path
+    vid.write_bytes(b"video-bytes-v2-longer")
+    assert build_ai_selection_cache_path(**base_kwargs) != p_base

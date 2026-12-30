@@ -38,6 +38,7 @@ def export_davinci_fcpxml(
     include_mix: bool = False,
     reuse_wav: bool = True,
     vertical_9x16: bool = False,
+    trim_aux_wav: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Export rough cut or Shorts plan to DaVinci Resolve FCPXML v1.9 with synced lane='-1' WAV audio."""
     if isinstance(plan_or_path, Path):
@@ -73,13 +74,38 @@ def export_davinci_fcpxml(
         plan_audio_info=plan_audio_info,
         include_mix=include_mix,
     )
-    exported_wavs = export_auxiliary_wavs(
-        video_path=video_path,
-        aux_tracks=aux_tracks,
-        output_dir=output_dir,
-        exact_duration_sec=exact_duration_sec,
-        reuse_wav=reuse_wav,
-    )
+
+    valid_plan_clips: list[tuple[dict[str, Any], int, int]] = []
+    for clip in plan.get("klipler", []):
+        sf = max(0, int(round(float(clip["start_sec"]) * fps_float)))
+        ef = min(total_frames, int(round(float(clip["end_sec"]) * fps_float)))
+        if ef - sf > 0:
+            valid_plan_clips.append((clip, sf, ef))
+
+    if trim_aux_wav and valid_plan_clips:
+        trim_start_frame = min(sf for _, sf, _ in valid_plan_clips)
+        trim_end_frame = max(ef for _, _, ef in valid_plan_clips)
+        trim_total_frames = trim_end_frame - trim_start_frame
+        aux_asset_dur = _frames_to_fcpxml_rational(trim_total_frames, fps_num, fps_den)
+        exported_wavs = export_auxiliary_wavs(
+            video_path=video_path,
+            aux_tracks=aux_tracks,
+            output_dir=output_dir,
+            exact_duration_sec=trim_total_frames / fps_float,
+            reuse_wav=False,
+            trim_start_sec=trim_start_frame / fps_float,
+            filename_prefix=output_fcpxml_path.stem,
+        )
+    else:
+        trim_start_frame = 0
+        aux_asset_dur = asset_dur
+        exported_wavs = export_auxiliary_wavs(
+            video_path=video_path,
+            aux_tracks=aux_tracks,
+            output_dir=output_dir,
+            exact_duration_sec=exact_duration_sec,
+            reuse_wav=reuse_wav,
+        )
 
     fcpxml = ET.Element("fcpxml", {"version": "1.9"})
     resources = ET.SubElement(fcpxml, "resources")
@@ -139,7 +165,7 @@ def export_davinci_fcpxml(
                 "id": aux["asset_id"],
                 "name": aux["wav_path"].name,
                 "start": "0s",
-                "duration": asset_dur,
+                "duration": aux_asset_dur,
                 "hasVideo": "0",
                 "hasAudio": "1",
                 "audioSources": "1",
@@ -185,13 +211,8 @@ def export_davinci_fcpxml(
     connected_audio_clips = 0
     marker_counts: dict[str, int] = {"Aksiyon": 0, "Anlatim": 0, "Kontrol": 0}
 
-    for clip in plan.get("klipler", []):
-        start_frame = max(0, int(round(float(clip["start_sec"]) * fps_float)))
-        end_frame = min(total_frames, int(round(float(clip["end_sec"]) * fps_float)))
+    for clip, start_frame, end_frame in valid_plan_clips:
         dur_frames = end_frame - start_frame
-        if dur_frames <= 0:
-            continue
-
         added_clips += 1
         label = str(clip.get("etiket", "Anlatim"))
         marker_counts[label] = marker_counts.get(label, 0) + 1
@@ -201,6 +222,7 @@ def export_davinci_fcpxml(
 
         offset_str = _frames_to_fcpxml_rational(offset_frames, fps_num, fps_den)
         start_str = _frames_to_fcpxml_rational(start_frame, fps_num, fps_den)
+        aux_start_str = _frames_to_fcpxml_rational(start_frame - trim_start_frame, fps_num, fps_den)
         dur_str = _frames_to_fcpxml_rational(dur_frames, fps_num, fps_den)
 
         spine_attrs: dict[str, str] = {
@@ -330,14 +352,15 @@ def export_davinci_fcpxml(
 
         # CRITICAL SYNC RULE (FCPXML v1.9):
         # Connected <asset-clip> elements MUST precede <marker> and satisfy:
-        # child offset == parent start, child start == parent start, child duration == parent duration.
+        # child offset == parent start, child start == local offset in WAV (0s for trimmed Shorts WAV,
+        # parent start for full-length WAV), child duration == parent duration.
         for aux in exported_wavs:
             aux_attrs: dict[str, str] = {
                 "ref": aux["asset_id"],
                 "lane": str(aux["lane"]),
                 "offset": start_str,
                 "name": f"Clip {added_clips:03d} [{aux['etiket_adi']}]",
-                "start": start_str,
+                "start": aux_start_str,
                 "duration": dur_str,
                 "audioRole": aux["audio_role"],
             }

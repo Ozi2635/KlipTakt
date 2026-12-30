@@ -26,6 +26,7 @@ from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -181,6 +182,7 @@ class ProcessingWorker(QThread):
         game_track: int | None = None,
         secondary_speech_track: int | None = None,
         edit_note: str = "",
+        force_reanalyze: bool = False,
         gemini_error_labels: dict[str, str] | None = None,
         multi_clip_paths: list[Path] | None = None,
         timeline_width: int | None = None,
@@ -197,6 +199,7 @@ class ProcessingWorker(QThread):
         self.game_track = game_track
         self.secondary_speech_track = secondary_speech_track
         self.edit_note = edit_note
+        self.force_reanalyze = bool(force_reanalyze)
         self.gemini_error_labels = gemini_error_labels or {}
         self.multi_clip_paths = list(multi_clip_paths or [])
         self.timeline_width = timeline_width
@@ -327,6 +330,7 @@ class ProcessingWorker(QThread):
                     secondary_speech_track=self.secondary_speech_track,
                     game_track=self.game_track,
                     model_name=self.settings.whisper_model,
+                    force_reanalyze=self.force_reanalyze,
                     ollama_url=self.settings.ollama_url,
                 )
                 result = run_ai_edit_pipeline(
@@ -1127,6 +1131,12 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_ai_note_hint.setObjectName("ParamDesc")
         self.lbl_ai_note_hint.setWordWrap(True)
         note_wrap.addWidget(self.lbl_ai_note_hint)
+
+        self.chk_ai_force_reanalyze = QCheckBox()
+        self.chk_ai_force_reanalyze.setChecked(False)
+        self.chk_ai_force_reanalyze.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_ai_force_reanalyze.setStyleSheet("color: #CBD5E1; font-size: 12px; padding-top: 2px;")
+        note_wrap.addWidget(self.chk_ai_force_reanalyze)
         ap_lay.addLayout(note_wrap)
 
         self.lbl_ai_edit_hint = QLabel()
@@ -1433,6 +1443,8 @@ class KlipTaktWindow(QMainWindow):
         self.lbl_ai_note_title.setText(self.i18n.t("ai_note_title"))
         self.edit_ai_note.setPlaceholderText(self.i18n.t("ai_edit_note_placeholder"))
         self.lbl_ai_note_hint.setText(self.i18n.t("ai_note_hint"))
+        self.chk_ai_force_reanalyze.setText(self.i18n.t("ai_force_reanalyze_label"))
+        self.chk_ai_force_reanalyze.setToolTip(self.i18n.t("ai_force_reanalyze_tooltip"))
         self.lbl_ai_edit_hint.setText(self.i18n.t("ai_edit_drop_hint"))
 
         # Shorts params
@@ -2014,6 +2026,7 @@ class KlipTaktWindow(QMainWindow):
         self.mic_track_no = None
         self.game_track_no = None
         self.secondary_speech_track_no = None
+        self.chk_ai_force_reanalyze.setChecked(False)
 
         size_mb = path.stat().st_size / (1024 * 1024)
         self.lbl_file_name.setText(path.name)
@@ -2270,6 +2283,7 @@ class KlipTaktWindow(QMainWindow):
         self.mic_track_no = None
         self.game_track_no = None
         self.secondary_speech_track_no = None
+        self.chk_ai_force_reanalyze.setChecked(False)
         self.drop_zone.set_has_file(False)
         self.center_stack.setCurrentIndex(0)
         self.bottom_stack.setCurrentIndex(0)
@@ -2363,6 +2377,11 @@ class KlipTaktWindow(QMainWindow):
             game_track=self.game_track_no,
             secondary_speech_track=self.secondary_speech_track_no,
             edit_note=self.edit_ai_note.text().strip() if self.active_mode == "ai_edit" else "",
+            force_reanalyze=(
+                self.chk_ai_force_reanalyze.isChecked()
+                if self.active_mode == "ai_edit"
+                else False
+            ),
             gemini_error_labels=self.i18n.gemini_error_labels(),
         )
         self._proc_worker.progress.connect(self._on_worker_progress)
@@ -2456,6 +2475,7 @@ class KlipTaktWindow(QMainWindow):
             else:
                 mp4_c = int(result.get("mp4_count", 0))
                 xml_c = int(result.get("xml_count", 0))
+                srt_c = int(result.get("srt_count", 0))
                 txt_c = int(result.get("txt_count", 0))
                 files = list(result.get("files") or [])
                 parts: list[str] = []
@@ -2469,6 +2489,8 @@ class KlipTaktWindow(QMainWindow):
                         ext_tags.append(".xml")
                     ext_str = "/".join(ext_tags) if ext_tags else "XML"
                     parts.append(f"{xml_c} {ext_str}")
+                if srt_c > 0:
+                    parts.append(f"{srt_c} .srt")
                 if txt_c > 0:
                     parts.append(f"{txt_c} .txt")
                 if parts:

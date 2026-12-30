@@ -61,6 +61,7 @@ def export_premiere_xml(
     include_mix: bool = False,
     reuse_wav: bool = True,
     vertical_9x16: bool = False,
+    trim_aux_wav: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Export rough cut or Shorts plan to Adobe Premiere Pro XMEML v5 (.xml) with V1+A1+A2 <link> locking."""
     if isinstance(plan_or_path, Path):
@@ -92,13 +93,6 @@ def export_premiere_xml(
         audio_streams=media["ses_kanallari"],
         plan_audio_info=plan_audio_info,
         include_mix=include_mix,
-    )
-    exported_wavs = export_auxiliary_wavs(
-        video_path=video_path,
-        aux_tracks=aux_tracks,
-        output_dir=output_dir,
-        exact_duration_sec=exact_duration_sec,
-        reuse_wav=reuse_wav,
     )
 
     # Pre-calculate valid frame-accurate clips
@@ -136,6 +130,30 @@ def export_premiere_xml(
             }
         )
         timeline_cursor += dur_frames
+
+    if trim_aux_wav and valid_clips:
+        trim_start_frame = min(c["in"] for c in valid_clips)
+        trim_end_frame = max(c["out"] for c in valid_clips)
+        aux_total_frames = trim_end_frame - trim_start_frame
+        exported_wavs = export_auxiliary_wavs(
+            video_path=video_path,
+            aux_tracks=aux_tracks,
+            output_dir=output_dir,
+            exact_duration_sec=aux_total_frames / fps_float,
+            reuse_wav=False,
+            trim_start_sec=trim_start_frame / fps_float,
+            filename_prefix=output_xml_path.stem,
+        )
+    else:
+        trim_start_frame = 0
+        aux_total_frames = total_frames
+        exported_wavs = export_auxiliary_wavs(
+            video_path=video_path,
+            aux_tracks=aux_tracks,
+            output_dir=output_dir,
+            exact_duration_sec=exact_duration_sec,
+            reuse_wav=reuse_wav,
+        )
 
     xmeml = ET.Element("xmeml", {"version": "5"})
     sequence = ET.SubElement(xmeml, "sequence", {"id": "sequence-kliptakt-1"})
@@ -510,12 +528,12 @@ def export_premiere_xml(
             ET.SubElement(ci, "masterclipid").text = master_id
             ET.SubElement(ci, "name").text = f"Clip {idx:03d} [{aux['etiket_adi']}]"
             ET.SubElement(ci, "enabled").text = "FALSE" if c["disabled"] else "TRUE"
-            ET.SubElement(ci, "duration").text = str(total_frames)
+            ET.SubElement(ci, "duration").text = str(aux_total_frames)
             _append_rate(ci, timebase, is_ntsc)
             ET.SubElement(ci, "start").text = str(c["start"])
             ET.SubElement(ci, "end").text = str(c["end"])
-            ET.SubElement(ci, "in").text = str(c["in"])
-            ET.SubElement(ci, "out").text = str(c["out"])
+            ET.SubElement(ci, "in").text = str(c["in"] - trim_start_frame)
+            ET.SubElement(ci, "out").text = str(c["out"] - trim_start_frame)
 
             if not aux_file_defined:
                 aux_file_defined = True
@@ -523,7 +541,7 @@ def export_premiere_xml(
                 ET.SubElement(af_el, "name").text = aux["wav_path"].name
                 ET.SubElement(af_el, "pathurl").text = aux["premiere_uri"]
                 _append_rate(af_el, timebase, is_ntsc)
-                ET.SubElement(af_el, "duration").text = str(total_frames)
+                ET.SubElement(af_el, "duration").text = str(aux_total_frames)
                 _append_timecode(af_el, timebase, is_ntsc)
                 af_media = ET.SubElement(af_el, "media")
                 afa = ET.SubElement(af_media, "audio")

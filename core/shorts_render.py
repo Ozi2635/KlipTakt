@@ -25,6 +25,7 @@ from core.logging_utils import append_diag_log
 from core.shorts_ai import SelectedShortClip
 
 END_BREATHING_PAD_SEC = 0.0
+SHORTS_LOUDNORM_FILTER: str = "loudnorm=I=-14:TP=-1.0:LRA=11"
 
 GPU_ENCODER_CANDIDATES: tuple[str, ...] = ("h264_nvenc", "h264_amf", "h264_qsv")
 CPU_ENCODER: str = "libx264"
@@ -434,7 +435,7 @@ def render_short_video(
                 a_inputs = "".join(f"[0:a:{i}]" for i in unique_streams)
                 fc_parts.append(
                     f"{a_inputs}amix=inputs={len(unique_streams)}:duration=longest:"
-                    f"dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+                    f"dropout_transition=0:normalize=0,alimiter=limit=0.95,{SHORTS_LOUDNORM_FILTER}[aout]"
                 )
                 cmd.extend(
                     [
@@ -451,6 +452,8 @@ def render_short_video(
                     [
                         "-filter_complex",
                         ";".join(fc_parts),
+                        "-af",
+                        SHORTS_LOUDNORM_FILTER,
                         "-map",
                         "[vout]",
                         "-map",
@@ -462,6 +465,8 @@ def render_short_video(
                     [
                         "-filter_complex",
                         ";".join(fc_parts),
+                        "-af",
+                        SHORTS_LOUDNORM_FILTER,
                         "-map",
                         "[vout]",
                         "-map",
@@ -488,7 +493,7 @@ def render_short_video(
                 a_inputs = "".join(f"[0:a:{i}]" for i in unique_streams)
                 a_chain = (
                     f"{a_inputs}amix=inputs={len(unique_streams)}:duration=longest:"
-                    f"dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+                    f"dropout_transition=0:normalize=0,alimiter=limit=0.95,{SHORTS_LOUDNORM_FILTER}[aout]"
                 )
                 cmd.extend(
                     [
@@ -505,6 +510,8 @@ def render_short_video(
                     [
                         "-vf",
                         vf_expr,
+                        "-af",
+                        SHORTS_LOUDNORM_FILTER,
                         "-map",
                         "0:v:0",
                         "-map",
@@ -512,7 +519,7 @@ def render_short_video(
                     ]
                 )
             else:
-                cmd.extend(["-vf", vf_expr])
+                cmd.extend(["-vf", vf_expr, "-af", SHORTS_LOUDNORM_FILTER])
 
         audio_and_tail = [
             "-c:a",
@@ -660,7 +667,8 @@ def render_montage_video(
                     a_inputs = "".join(f"[0:a:{i}]" for i in unique_streams)
                     a_chain = (
                         f"{a_inputs}amix=inputs={len(unique_streams)}:duration=longest:"
-                        f"dropout_transition=0:normalize=0,alimiter=limit=0.95,{afade_expr}[aout]"
+                        f"dropout_transition=0:normalize=0,alimiter=limit=0.95,"
+                        f"{SHORTS_LOUDNORM_FILTER},{afade_expr}[aout]"
                     )
                     cmd.extend(
                         [
@@ -678,7 +686,7 @@ def render_montage_video(
                             "-vf",
                             vf_expr,
                             "-af",
-                            afade_expr,
+                            f"{SHORTS_LOUDNORM_FILTER},{afade_expr}",
                             "-map",
                             "0:v:0",
                             "-map",
@@ -686,7 +694,7 @@ def render_montage_video(
                         ]
                     )
                 else:
-                    cmd.extend(["-vf", vf_expr, "-af", afade_expr])
+                    cmd.extend(["-vf", vf_expr, "-af", f"{SHORTS_LOUDNORM_FILTER},{afade_expr}"])
 
                 cmd.extend(build_video_encoder_args(enc_name))
                 cmd.extend(

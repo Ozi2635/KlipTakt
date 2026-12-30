@@ -29,7 +29,10 @@ from core.ai_edit import (
     DEFAULT_GEMINI_MODEL,
     build_ai_edit_blocks,
     build_ai_edit_plan,
+    build_ai_selection_cache_path,
+    load_ai_selection_cache,
     run_ai_block_selection,
+    save_ai_selection_cache,
 )
 from core.shorts_ai import (
     SelectedShortClip,
@@ -749,6 +752,7 @@ def run_shorts_pipeline(
         created_files: list[str] = []
         mp4_count = 0
         xml_count = 0
+        srt_count = 0
         txt_count = 0
 
         with tempfile.TemporaryDirectory(prefix="kliptakt_job_") as tmp_dir:
@@ -879,8 +883,9 @@ def run_shorts_pipeline(
                                 export_davinci_fcpxml(
                                     nle_plan,
                                     fcpxml_path,
-                                    reuse_wav=True,
+                                    reuse_wav=False,
                                     vertical_9x16=True,
+                                    trim_aux_wav=True,
                                 )
                                 created_files.append(fcpxml_path.name)
                                 xml_count += 1
@@ -891,8 +896,9 @@ def run_shorts_pipeline(
                                 export_premiere_xml(
                                     nle_plan,
                                     xml_path,
-                                    reuse_wav=True,
+                                    reuse_wav=False,
                                     vertical_9x16=True,
+                                    trim_aux_wav=True,
                                 )
                                 created_files.append(xml_path.name)
                                 xml_count += 1
@@ -1074,15 +1080,28 @@ def run_shorts_pipeline(
                         reframe_shots, config.subtitle_margin_v
                     )
 
-                    if want_mp4:
-                        ass_path = tmp_path / f"sub_clip_{idx:02d}.ass"
+                    want_nle = want_davinci or want_premiere
+                    ass_path = tmp_path / f"sub_clip_{idx:02d}.ass"
+                    out_srt = (
+                        get_unique_path(out_dir / f"{stem}_shorts_{idx:02d}.srt")
+                        if want_nle
+                        else None
+                    )
+                    line_count = 0
+                    if want_mp4 or want_nle:
                         line_count = generate_ass_subtitles(
                             transcript=transcript,
                             clip_start_sec=clip.start_sec,
                             clip_end_sec=clip.end_sec,
                             ass_path=ass_path,
                             margin_v=eff_margin_v,
+                            srt_path=out_srt,
                         )
+                        if out_srt is not None and line_count > 0:
+                            created_files.append(out_srt.name)
+                            srt_count += 1
+
+                    if want_mp4:
                         render_short_video(
                             source_video=video_path,
                             clip=clip,
@@ -1105,7 +1124,7 @@ def run_shorts_pipeline(
                     created_files.append(out_txt.name)
                     txt_count += 1
 
-                    if want_davinci or want_premiere:
+                    if want_nle:
                         nle_plan = build_short_nle_plan(
                             video_path,
                             clip,
@@ -1119,8 +1138,9 @@ def run_shorts_pipeline(
                             export_davinci_fcpxml(
                                 nle_plan,
                                 fcpxml_path,
-                                reuse_wav=True,
+                                reuse_wav=False,
                                 vertical_9x16=True,
+                                trim_aux_wav=True,
                             )
                             created_files.append(fcpxml_path.name)
                             xml_count += 1
@@ -1131,8 +1151,9 @@ def run_shorts_pipeline(
                             export_premiere_xml(
                                 nle_plan,
                                 xml_path,
-                                reuse_wav=True,
+                                reuse_wav=False,
                                 vertical_9x16=True,
+                                trim_aux_wav=True,
                             )
                             created_files.append(xml_path.name)
                             xml_count += 1
@@ -1150,6 +1171,7 @@ def run_shorts_pipeline(
             "count": len(clips),
             "mp4_count": mp4_count,
             "xml_count": xml_count,
+            "srt_count": srt_count,
             "txt_count": txt_count,
             "files": created_files,
             "output_mode": out_mode,
@@ -1182,6 +1204,7 @@ class AIEditConfig:
     game_track: int | None = None
     model_name: str = "large-v3"
     use_cache: bool = True
+    force_reanalyze: bool = False
     ollama_url: str = "http://127.0.0.1:11434"
 
 
@@ -1232,29 +1255,58 @@ def run_ai_edit_pipeline(
         )
 
         check_cancelled("ai_edit", eff_ctrl)
-        _emit(progress_callback, 58, "status_ai_selecting")
-        blocks = build_ai_edit_blocks(
-            analysis_data,
-            aggressiveness=config.aggressiveness,
-        )
         spoken_lang = str((analysis_data.get("transkript") or {}).get("dil") or config.speech_lang)
-
-        selection = run_ai_block_selection(
-            blocks=blocks,
-            engine=config.ai_engine,
+        ses_info = analysis_data.get("ses_kanallari") or {}
+        eff_engine = (config.ai_engine or "ollama").strip().lower()
+        active_ai_model = config.gemini_model if eff_engine == "gemini" else config.ollama_model
+        sel_cache_path = build_ai_selection_cache_path(
+            video_path=video_path,
+            whisper_lang=f"{config.speech_lang}:{spoken_lang}",
+            whisper_model=config.model_name,
+            ai_engine=eff_engine,
+            ai_model=active_ai_model,
             aggressiveness=config.aggressiveness,
             edit_note=config.edit_note,
-            ollama_model=config.ollama_model,
-            ollama_url=config.ollama_url,
-            gemini_api_key=config.gemini_api_key,
-            gemini_model=config.gemini_model,
-            spoken_lang=spoken_lang,
-            progress_callback=lambda r: _emit(
-                progress_callback,
-                58 + int(round(r * 28)),
-                "status_ai_selecting",
-            ),
+            initial_prompt=config.initial_prompt,
+            mic_track=ses_info.get("mikrofon_kanal_no"),
+            game_track=ses_info.get("oyun_kanal_no"),
+            secondary_speech_track=ses_info.get("ikincil_konusma_kanal_no"),
+            cache_dir=CACHE_DIR,
         )
+
+        selection = None
+        selection_cache_hit = False
+        if config.use_cache and not config.force_reanalyze:
+            cached_sel = load_ai_selection_cache(sel_cache_path)
+            if cached_sel is not None:
+                selection = cached_sel
+                selection_cache_hit = True
+                _emit(progress_callback, 84, "status_cache_hit")
+
+        if selection is None:
+            _emit(progress_callback, 58, "status_ai_selecting")
+            blocks = build_ai_edit_blocks(
+                analysis_data,
+                aggressiveness=config.aggressiveness,
+            )
+            selection = run_ai_block_selection(
+                blocks=blocks,
+                engine=config.ai_engine,
+                aggressiveness=config.aggressiveness,
+                edit_note=config.edit_note,
+                ollama_model=config.ollama_model,
+                ollama_url=config.ollama_url,
+                gemini_api_key=config.gemini_api_key,
+                gemini_model=config.gemini_model,
+                spoken_lang=spoken_lang,
+                progress_callback=lambda r: _emit(
+                    progress_callback,
+                    58 + int(round(r * 28)),
+                    "status_ai_selecting",
+                ),
+            )
+            if config.use_cache:
+                save_ai_selection_cache(selection, sel_cache_path)
 
         check_cancelled("ai_edit", eff_ctrl)
         _emit(progress_callback, 88, "status_planning")
@@ -1302,6 +1354,7 @@ def run_ai_edit_pipeline(
             "windows_kept_failsafe": ai_summary["windows_kept_failsafe"],
             "last_error": ai_summary.get("last_error", ""),
             "output_mode": ai_summary["output_mode"],
+            "selection_cache_hit": selection_cache_hit,
             "files": created_files,
             "output_files": output_files,
             "output_dir": str(out_dir),

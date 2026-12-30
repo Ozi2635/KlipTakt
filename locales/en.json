@@ -292,5 +292,7 @@
   "multiclip_broll_desc_keep_short": "Keeps silent/video-only B-Roll clips ≤30s active in place; skips longer forgotten silent recordings.",
   "multiclip_broll_desc_disable_short": "Places silent B-Roll clips ≤30s disabled (grayed out) on the timeline so you can enable them with one key in your NLE.",
   "multiclip_broll_desc_skip": "Excludes all silent clips without speech or action from the timeline.",
-  "rough_profile_short_relaxed": "Relaxed"
+  "rough_profile_short_relaxed": "Relaxed",
+  "ai_force_reanalyze_label": "Re-run AI Analysis (Bypass Cache)",
+  "ai_force_reanalyze_tooltip": "When unchecked, cached AI decisions are reused for the same video and settings so Cut/Disable and DaVinci/Premiere switches finish in <1s."
 }

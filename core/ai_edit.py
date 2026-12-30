@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
+from core import CACHE_DIR
 from core.audio_analyzer import ACTIVE_SIGNAL_FLOOR_DB, silences_to_speech_intervals
 from core.cancellation import OperationCancelled, check_cancelled
 from core.gemini_models import (
@@ -65,6 +67,7 @@ AGGRESSIVENESS_MERGE_GAP: dict[str, float] = {
 
 WINDOW_ANOMALY_TRIGGER_RATIO: float = 0.85
 WINDOW_SOFT_CAP_RATIO: float = 0.78
+AI_SELECTION_CACHE_SCHEMA_VERSION: int = 1
 
 VALID_DROP_REASONS: tuple[str, ...] = (
     "retake",
@@ -197,6 +200,155 @@ class AIEditSelection:
 
 def _log_ai_edit(message: str) -> None:
     append_diag_log(f"ai_edit {message}")
+
+
+def build_ai_selection_cache_path(
+    video_path: Path,
+    whisper_lang: str,
+    whisper_model: str,
+    ai_engine: str,
+    ai_model: str,
+    aggressiveness: str,
+    edit_note: str = "",
+    initial_prompt: str = "",
+    mic_track: int | None = None,
+    game_track: int | None = None,
+    secondary_speech_track: int | None = None,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Build deterministic .cache/ai_selection_<hash>.json key for reusing LLM block selections
+    across Cut <-> Disable and DaVinci <-> Premiere re-exports without re-running the LLM.
+    """
+    target_dir = Path(cache_dir) if cache_dir is not None else CACHE_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    resolved = video_path.resolve()
+    try:
+        stat = resolved.stat()
+        video_fp = f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}"
+    except OSError:
+        video_fp = str(resolved)
+
+    norm_lang = str(whisper_lang or "auto").strip().lower() or "auto"
+    norm_wmodel = str(whisper_model or "large-v3").strip().lower()
+    norm_engine = str(ai_engine or "ollama").strip().lower()
+    norm_amodel = str(ai_model or "").strip().lower()
+    norm_agg = str(aggressiveness or "balanced").strip().lower()
+    note_hash = hashlib.sha256(str(edit_note or "").strip().encode("utf-8")).hexdigest()
+    prompt_hash = hashlib.sha256(str(initial_prompt or "").strip().encode("utf-8")).hexdigest()[:16]
+    raw_key = (
+        f"{video_fp}|lang={norm_lang}|wmodel={norm_wmodel}|"
+        f"mic={mic_track}|game={game_track}|sec={secondary_speech_track}|"
+        f"prompt={prompt_hash}|engine={norm_engine}|amodel={norm_amodel}|"
+        f"agg={norm_agg}|note={note_hash}|sv={AI_SELECTION_CACHE_SCHEMA_VERSION}"
+    )
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:14]
+    return target_dir / f"ai_selection_{digest}.json"
+
+
+def save_ai_selection_cache(
+    selection: AIEditSelection,
+    cache_path: Path,
+) -> bool:
+    """Persist a healthy AIEditSelection to JSON cache. Never caches partial/failsafe runs."""
+    if selection.windows_kept_failsafe > 0:
+        return False
+    if selection.windows_total > 0 and selection.windows_processed == 0:
+        return False
+
+    payload: dict[str, Any] = {
+        "schema_version": AI_SELECTION_CACHE_SCHEMA_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "engine": selection.engine,
+        "windows_total": int(selection.windows_total),
+        "windows_processed": int(selection.windows_processed),
+        "windows_kept_failsafe": int(selection.windows_kept_failsafe),
+        "anomaly_windows_rejected": int(selection.anomaly_windows_rejected),
+        "window_soft_capped_count": int(selection.window_soft_capped_count),
+        "capped_restored_count": int(selection.capped_restored_count),
+        "last_error": str(selection.last_error or ""),
+        "dropped_ids": {str(int(k)): str(v) for k, v in selection.dropped_ids.items()},
+        "blocks": [
+            {
+                "block_id": int(b.block_id),
+                "start_sec": float(b.start_sec),
+                "end_sec": float(b.end_sec),
+                "text": str(b.text),
+                "word_count": int(b.word_count),
+                "locked_action": bool(b.locked_action),
+                "action_level": str(b.action_level),
+                "has_speech": bool(b.has_speech),
+                "speaker_source": str(b.speaker_source),
+                "raw_start_sec": float(b.raw_start_sec) if b.raw_start_sec is not None else None,
+            }
+            for b in selection.blocks
+        ],
+    }
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return True
+    except OSError:
+        return False
+
+
+def load_ai_selection_cache(cache_path: Path) -> AIEditSelection | None:
+    """Load a previously cached healthy AIEditSelection; returns None on miss or corruption."""
+    if not cache_path.is_file():
+        return None
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        if int(raw.get("schema_version", 0)) != AI_SELECTION_CACHE_SCHEMA_VERSION:
+            return None
+        windows_total = int(raw.get("windows_total", 0))
+        windows_processed = int(raw.get("windows_processed", 0))
+        windows_kept_failsafe = int(raw.get("windows_kept_failsafe", 0))
+        if windows_kept_failsafe > 0 or (windows_total > 0 and windows_processed == 0):
+            return None
+
+        raw_blocks = raw.get("blocks")
+        raw_drops = raw.get("dropped_ids")
+        if not isinstance(raw_blocks, list) or not isinstance(raw_drops, dict):
+            return None
+
+        blocks: list[AIEditBlock] = []
+        for item in raw_blocks:
+            if not isinstance(item, dict):
+                return None
+            raw_s = item.get("raw_start_sec")
+            blocks.append(
+                AIEditBlock(
+                    block_id=int(item["block_id"]),
+                    start_sec=float(item["start_sec"]),
+                    end_sec=float(item["end_sec"]),
+                    text=str(item.get("text", "")),
+                    word_count=int(item.get("word_count", 0)),
+                    locked_action=bool(item.get("locked_action", False)),
+                    action_level=str(item.get("action_level", "low")),
+                    has_speech=bool(item.get("has_speech", True)),
+                    speaker_source=str(item.get("speaker_source", "")),
+                    raw_start_sec=float(raw_s) if raw_s is not None else None,
+                )
+            )
+        dropped_ids = {int(k): str(v) for k, v in raw_drops.items()}
+        return AIEditSelection(
+            blocks=blocks,
+            dropped_ids=dropped_ids,
+            windows_total=windows_total,
+            windows_processed=windows_processed,
+            windows_kept_failsafe=windows_kept_failsafe,
+            anomaly_windows_rejected=int(raw.get("anomaly_windows_rejected", 0)),
+            window_soft_capped_count=int(raw.get("window_soft_capped_count", 0)),
+            capped_restored_count=int(raw.get("capped_restored_count", 0)),
+            engine=str(raw.get("engine", "ollama")),
+            last_error=str(raw.get("last_error", "")),
+        )
+    except Exception:
+        return None
 
 
 def _sleep_cancellable(seconds: float, stage: str) -> None:

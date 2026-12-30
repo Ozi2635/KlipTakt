@@ -292,5 +292,7 @@
   "multiclip_broll_desc_keep_short": "Behält stumme B-Roll-Clips ≤30 Sek. aktiv an ihrer Position; längere stille Aufnahmen werden übersprungen.",
   "multiclip_broll_desc_disable_short": "Legt stumme B-Roll-Clips ≤30 Sek. deaktiviert (ausgegraut) in die Timeline, um sie im NLE per Tastendruck zu aktivieren.",
   "multiclip_broll_desc_skip": "Entfernt alle stummen Clips ohne Sprache oder Action vollständig aus der Timeline.",
-  "rough_profile_short_relaxed": "Entspannt"
+  "rough_profile_short_relaxed": "Entspannt",
+  "ai_force_reanalyze_label": "KI-Analyse neu ausführen (Cache umgehen)",
+  "ai_force_reanalyze_tooltip": "Wenn deaktiviert, werden gespeicherte KI-Entscheidungen für dasselbe Video wiederverwendet; Wechsel zwischen Schnitt/Deaktivieren und DaVinci/Premiere dauern <1 Sek."
 }

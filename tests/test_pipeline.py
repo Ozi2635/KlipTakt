@@ -493,3 +493,240 @@ def test_ai_edit_pipeline_cancel_before_export(tmp_path: Path) -> None:
     assert mock_pr.call_count == 0
     assert list(out_dir.glob("*.fcpxml")) == []
     assert list(out_dir.glob("*.xml")) == []
+
+
+def test_ai_edit_pipeline_selection_cache_hit_cut_disable_and_force_reanalyze(tmp_path: Path) -> None:
+    from core.ai_edit import AIEditBlock, AIEditSelection
+    from core.pipeline import AIEditConfig, run_ai_edit_pipeline
+
+    vid = tmp_path / "cached_ai.mp4"
+    vid.write_bytes(b"video-content")
+    out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+
+    fake_analysis = {
+        "video_adi": vid.name,
+        "video_yolu": str(vid),
+        "video_bilgisi": {"sure_sn": 60.0, "fps": 60.0, "genislik": 1920, "yukseklik": 1080},
+        "ses_kanallari": {
+            "mikrofon_kanal_no": 2,
+            "oyun_kanal_no": 1,
+            "ikincil_konusma_kanal_no": None,
+            "miks_kanal_no": None,
+            "kanallar": [{"kanal_no": 1}, {"kanal_no": 2}],
+        },
+        "transkript": {"dil": "tr", "kelimeler": [], "segmentler": []},
+        "oyun_enerji": {"saniye_bazli": [], "yuzdelikler": {}},
+    }
+    blocks = [
+        AIEditBlock(1, 0.0, 10.0, "Merhaba.", 5),
+        AIEditBlock(2, 11.0, 20.0, "Eh sey.", 4),
+        AIEditBlock(3, 21.0, 30.0, "Sonuc.", 5),
+    ]
+    sel = AIEditSelection(
+        blocks=blocks,
+        dropped_ids={2: "filler"},
+        windows_total=1,
+        windows_processed=1,
+        engine="ollama",
+    )
+
+    progress_events: list[str] = []
+
+    with (
+        mock.patch("core.pipeline.CACHE_DIR", cache_dir),
+        mock.patch("core.pipeline.analyze_video_for_rough_cut", return_value=(cache_dir / "a.json", fake_analysis)),
+        mock.patch("core.pipeline.build_ai_edit_blocks", return_value=blocks),
+        mock.patch("core.pipeline.run_ai_block_selection", return_value=sel) as mock_llm,
+        mock.patch("core.pipeline.export_davinci_fcpxml") as mock_dv,
+        mock.patch("core.pipeline.export_premiere_xml") as mock_pr,
+    ):
+        # 1) First run (Cut + DaVinci) -> cache miss, runs LLM once and writes selection cache
+        res1 = run_ai_edit_pipeline(
+            vid,
+            AIEditConfig(output_dir=out_dir, output_mode="cut", export_format="davinci", aggressiveness="balanced"),
+        )
+        assert res1["selection_cache_hit"] is False
+        assert mock_llm.call_count == 1
+        assert mock_dv.call_count == 1
+
+        # 2) Second run (Disable + Premiere, same LLM params) -> instant cache hit, ZERO LLM calls!
+        res2 = run_ai_edit_pipeline(
+            vid,
+            AIEditConfig(output_dir=out_dir, output_mode="disable", export_format="premiere", aggressiveness="balanced"),
+            progress_callback=lambda _pct, key, _p: progress_events.append(key),
+        )
+        assert res2["selection_cache_hit"] is True
+        assert res2["output_mode"] == "disable"
+        assert mock_llm.call_count == 1
+        assert mock_pr.call_count == 1
+        assert "status_cache_hit" in progress_events
+
+        # 3) Third run with force_reanalyze=True -> bypasses cache and invokes LLM again
+        res3 = run_ai_edit_pipeline(
+            vid,
+            AIEditConfig(
+                output_dir=out_dir,
+                output_mode="disable",
+                export_format="davinci",
+                aggressiveness="balanced",
+                force_reanalyze=True,
+            ),
+        )
+        assert res3["selection_cache_hit"] is False
+        assert mock_llm.call_count == 2
+
+    # Verify UI ProcessingWorker forwards force_reanalyze to AIEditConfig
+    try:
+        from ui import UserSettings
+        from ui.app import ProcessingWorker
+    except ImportError:
+        return
+
+    captured_ai_cfg: list[AIEditConfig] = []
+    failed_msgs: list[str] = []
+
+    def _capture_ai(video_path, config, controller=None, progress_callback=None):
+        captured_ai_cfg.append(config)
+        return {
+            "clips": 1,
+            "dropped_blocks": 0,
+            "kept_blocks": 1,
+            "raw_min": "1.0",
+            "cut_min": "1.0",
+            "saved": "0",
+            "windows_total": 1,
+            "windows_processed": 1,
+            "windows_kept_failsafe": 0,
+            "output_mode": "cut",
+            "output_dir": str(config.output_dir),
+        }
+
+    worker = ProcessingWorker(
+        mode="ai_edit",
+        video_path=vid,
+        settings=UserSettings(output_dir=str(out_dir)),
+        txt_labels={},
+        force_reanalyze=True,
+    )
+    worker.failed.connect(failed_msgs.append)
+    with mock.patch("ui.app.run_ai_edit_pipeline", side_effect=_capture_ai):
+        worker.run()
+    assert failed_msgs == []
+    assert len(captured_ai_cfg) == 1
+    assert captured_ai_cfg[0].force_reanalyze is True
+
+
+def test_shorts_pipeline_exports_companion_srt_and_trimmed_wav_flag_across_modes(tmp_path: Path) -> None:
+    from core.transcriber import WordTimestamp
+
+    vid = tmp_path / "story_srt.mp4"
+    vid.write_bytes(b"v" * 32)
+    fake_probe = {
+        "video": {"sure_sn": 180.0, "genislik": 1920, "yukseklik": 1080},
+        "ses_akislari": [
+            {"akis_indeksi": 0, "kanal_no": 1, "ad": "Game", "channels": 2, "sample_rate": 48000, "bit_rate": 192000},
+            {"akis_indeksi": 1, "kanal_no": 2, "ad": "Mic", "channels": 1, "sample_rate": 48000, "bit_rate": 128000},
+        ],
+    }
+    fake_tracks = {
+        "mikrofon_indeks": 1,
+        "mikrofon_kanal_no": 2,
+        "oyun_indeks": 0,
+        "oyun_kanal_no": 1,
+        "ikincil_konusma_indeks": None,
+        "ikincil_konusma_kanal_no": None,
+        "miks_indeks": None,
+        "miks_kanal_no": None,
+        "kanallar": fake_probe["ses_akislari"],
+    }
+    fake_tr = TranscriptResult(
+        video_name=vid.name,
+        duration_sec=180.0,
+        language="tr",
+        language_probability=0.99,
+        model="large-v3",
+        device="cpu",
+        segments=[
+            TranscriptSegment(
+                1,
+                50.0,
+                55.0,
+                "Harika bir vuruş oldu!",
+                [
+                    WordTimestamp("Harika", 50.0, 51.0),
+                    WordTimestamp("bir", 51.1, 51.5),
+                    WordTimestamp("vuruş", 51.6, 52.5),
+                    WordTimestamp("oldu!", 52.6, 54.0),
+                ],
+            )
+        ],
+        checked_with_retry=True,
+    )
+    clip = SelectedShortClip("00:00:50", "00:01:30", 50.0, 90.0, "Vuruş", "Desc", "Reason")
+
+    for mode, exp_mp4, exp_srt, exp_dv, exp_pr in (
+        ("mp4_davinci", 1, 1, 1, 0),
+        ("davinci_only", 0, 1, 1, 0),
+        ("premiere_only", 0, 1, 0, 1),
+        ("mp4_only", 1, 0, 0, 0),
+    ):
+        out_dir = tmp_path / f"out_{mode}"
+        cfg = ShortsConfig(
+            output_dir=out_dir,
+            shorts_engine="fast",
+            shorts_style="story",
+            shorts_output_mode=mode,
+            framing_mode="center",
+        )
+        with (
+            mock.patch("core.pipeline.probe_media", return_value=fake_probe),
+            mock.patch("core.pipeline.detect_audio_tracks", return_value=fake_tracks),
+            mock.patch("core.pipeline.build_transcript_cache_path", return_value=tmp_path / "missing.json"),
+            mock.patch("core.pipeline.extract_16k_mono_wav"),
+            mock.patch("core.pipeline.load_wav_as_numpy", return_value=([0.0] * 16000, 16000)),
+            mock.patch("core.pipeline.analyze_action_peaks", return_value={"saniye_bazli": []}),
+            mock.patch("core.pipeline.transcribe_in_subprocess", return_value=fake_tr),
+            mock.patch("core.pipeline.select_clips_fast_no_ai", return_value=[clip]),
+            mock.patch("core.pipeline.render_short_video") as mock_render,
+            mock.patch("core.pipeline.export_davinci_fcpxml") as mock_dv,
+            mock.patch("core.pipeline.export_premiere_xml") as mock_pr,
+        ):
+            res = run_shorts_pipeline(vid, cfg)
+
+        assert res["mp4_count"] == exp_mp4
+        assert res["srt_count"] == exp_srt
+        assert mock_render.call_count == exp_mp4
+        assert mock_dv.call_count == exp_dv
+        assert mock_pr.call_count == exp_pr
+        if exp_dv:
+            assert mock_dv.call_args.kwargs["trim_aux_wav"] is True
+        if exp_pr:
+            assert mock_pr.call_args.kwargs["trim_aux_wav"] is True
+        srt_files = list(out_dir.glob("*.srt"))
+        assert len(srt_files) == exp_srt
+        if exp_srt:
+            srt_txt = srt_files[0].read_text(encoding="utf-8")
+            assert "00:00:00,000 -->" in srt_txt
+            assert "Harika bir vuruş oldu!" in srt_txt
+
+    # Empty transcript in clip range -> davinci_only must NOT write a 0-byte .srt file
+    empty_clip = SelectedShortClip("00:02:00", "00:02:40", 120.0, 160.0, "Quiet", "D", "R")
+    out_empty = tmp_path / "out_empty_srt"
+    with (
+        mock.patch("core.pipeline.probe_media", return_value=fake_probe),
+        mock.patch("core.pipeline.detect_audio_tracks", return_value=fake_tracks),
+        mock.patch("core.pipeline.build_transcript_cache_path", return_value=tmp_path / "missing.json"),
+        mock.patch("core.pipeline.extract_16k_mono_wav"),
+        mock.patch("core.pipeline.load_wav_as_numpy", return_value=([0.0] * 16000, 16000)),
+        mock.patch("core.pipeline.analyze_action_peaks", return_value={"saniye_bazli": []}),
+        mock.patch("core.pipeline.transcribe_in_subprocess", return_value=fake_tr),
+        mock.patch("core.pipeline.select_clips_fast_no_ai", return_value=[empty_clip]),
+        mock.patch("core.pipeline.export_davinci_fcpxml"),
+    ):
+        res_empty = run_shorts_pipeline(
+            vid,
+            ShortsConfig(output_dir=out_empty, shorts_engine="fast", shorts_output_mode="davinci_only"),
+        )
+    assert res_empty["srt_count"] == 0
+    assert list(out_empty.glob("*.srt")) == []

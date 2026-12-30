@@ -292,5 +292,7 @@
   "multiclip_broll_desc_keep_short": "30 sn ve altı konuşmasız/sessiz B-Roll klipleri sırasını bozmadan aktif korur; daha uzun sessiz kayıtları atlar.",
   "multiclip_broll_desc_disable_short": "30 sn ve altı sessiz B-Roll klipleri timeline'da devre dışı (gri) tutar; NLE'de tek tuşla açabilirsiniz.",
   "multiclip_broll_desc_skip": "Konuşma veya aksiyon içermeyen tüm sessiz klipleri zaman çizelgesinden tamamen çıkarır.",
-  "rough_profile_short_relaxed": "Rahat"
+  "rough_profile_short_relaxed": "Rahat",
+  "ai_force_reanalyze_label": "Yeniden AI Analizi (Önbelleği Yoksay)",
+  "ai_force_reanalyze_tooltip": "İşaretlenmezse aynı video ve ayarlar için AI kararları önbellekten okunur; Kes/Devre Dışı ve DaVinci/Premiere geçişleri <1 sn sürer."
 }

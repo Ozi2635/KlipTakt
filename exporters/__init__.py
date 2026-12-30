@@ -211,16 +211,22 @@ def export_auxiliary_wavs(
     output_dir: Path,
     exact_duration_sec: float,
     reuse_wav: bool = True,
+    trim_start_sec: float | None = None,
+    filename_prefix: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Export each active auxiliary audio stream as a frame-accurate 48kHz PCM WAV matching video length."""
+    """Export each active auxiliary audio stream as a frame-accurate 48kHz PCM WAV.
+    When `trim_start_sec` is set (e.g. Shorts NLE XML), extracts only `[trim_start_sec, trim_start_sec + exact_duration_sec]`.
+    """
     ffmpeg_bin, _ = ensure_ffmpeg_in_path()
     output_dir.mkdir(parents=True, exist_ok=True)
     ctrl = get_active_controller()
+    wav_stem = (filename_prefix or "").strip() or video_path.stem
+    eff_trim_start = max(0.0, float(trim_start_sec)) if trim_start_sec is not None else None
 
     exported: list[dict[str, Any]] = []
     for i, track in enumerate(aux_tracks):
         check_cancelled("export_wav", ctrl)
-        wav_name = f"{video_path.stem}_track{track['kanal_no']}_{track['rol_dosya']}.wav"
+        wav_name = f"{wav_stem}_track{track['kanal_no']}_{track['rol_dosya']}.wav"
         wav_path = (output_dir / wav_name).resolve()
 
         if not (reuse_wav and wav_path.is_file() and wav_path.stat().st_size > 1024):
@@ -229,23 +235,29 @@ def export_auxiliary_wavs(
                 "-y",
                 "-v",
                 "error",
-                "-i",
-                str(video_path.resolve()),
-                "-map",
-                f"0:a:{track['akis_indeksi']}",
-                "-vn",
-                "-af",
-                "apad",
-                "-t",
-                f"{exact_duration_sec:.6f}",
-                "-c:a",
-                "pcm_s16le",
-                "-ar",
-                "48000",
-                "-ac",
-                str(track["channels"]),
-                str(wav_path),
             ]
+            if eff_trim_start is not None:
+                cmd.extend(["-ss", f"{eff_trim_start:.6f}"])
+            cmd.extend(
+                [
+                    "-i",
+                    str(video_path.resolve()),
+                    "-map",
+                    f"0:a:{track['akis_indeksi']}",
+                    "-vn",
+                    "-af",
+                    "apad",
+                    "-t",
+                    f"{exact_duration_sec:.6f}",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    str(track["channels"]),
+                    str(wav_path),
+                ]
+            )
             work_dir = Path(tempfile.mkdtemp(prefix="kliptakt_wav_"))
             err_log = work_dir / "ffmpeg_wav_err.log"
             if ctrl is not None:

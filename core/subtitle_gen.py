@@ -152,7 +152,8 @@ def generate_ass_subtitles(
     # UTF-8 with BOM ensures libass on Windows renders Turkish, Cyrillic, German, and Chinese cleanly
     ass_path.write_text(ass_content, encoding="utf-8-sig")
 
-    if srt_path is not None:
+    if srt_path is not None and lines:
+        srt_path.parent.mkdir(parents=True, exist_ok=True)
         srt_path.write_text(_render_srt_document(lines), encoding="utf-8")
 
     return len(lines)
