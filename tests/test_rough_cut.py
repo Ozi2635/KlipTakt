@@ -608,3 +608,101 @@ def test_reaction_preroll_profiles_and_multiclip_local_zero_isolation(tmp_path: 
     for entry in captured_entries:
         for seg in entry.segments:
             assert 0.0 <= seg["start_sec"] < seg["end_sec"] <= 30.0
+
+
+def test_whisper_hallucination_filter_removes_r6s_ghosts_and_keeps_valid_callouts(
+    tmp_path: Path,
+) -> None:
+    """Real R6S ghost hallucinations (foreign script, zero-duration loops, ultra-low prob)
+    are removed cleanly while English gaming callouts and Kontrol-band speech survive.
+    """
+    words = [
+        # 1) Valid Turkish + English gaming callout (must survive)
+        {"kelime": "burada", "baslangic": 5.0, "bitis": 5.4, "olasilik": 0.48},
+        {"kelime": "nice", "baslangic": 5.5, "bitis": 5.9, "olasilik": 0.49},
+        {"kelime": "half", "baslangic": 6.0, "bitis": 6.3, "olasilik": 0.85},
+        {"kelime": "hp", "baslangic": 6.4, "bitis": 6.7, "olasilik": 0.82},
+        {"kelime": "push", "baslangic": 6.8, "bitis": 7.1, "olasilik": 0.90},
+        # 2) Valid Kontrol-band single callout 'stairs' (p=0.291 -> must survive)
+        {"kelime": "stairs", "baslangic": 15.0, "bitis": 15.5, "olasilik": 0.291},
+        # 3) Ghost: 'burayı tur OWOUיא' (Hebrew script + ultra-low prob -> dropped)
+        {"kelime": "burayı", "baslangic": 30.0, "bitis": 33.6, "olasilik": 0.265},
+        {"kelime": "tur", "baslangic": 33.7, "bitis": 34.1, "olasilik": 0.0},
+        {"kelime": "OWOUיא", "baslangic": 36.8, "bitis": 42.8, "olasilik": 0.0},
+        # 4) Ghost: '24 ayı, ayı, ayı, ay shoes mi找 Audio ay×10 Eu' (CJK + 0-dur loop -> dropped)
+        {"kelime": "24", "baslangic": 60.0, "bitis": 61.3, "olasilik": 0.0},
+        {"kelime": "ayı,", "baslangic": 61.6, "bitis": 61.9, "olasilik": 0.057},
+        {"kelime": "ayı,", "baslangic": 62.1, "bitis": 62.1, "olasilik": 0.871},
+        {"kelime": "shoes", "baslangic": 62.1, "bitis": 62.1, "olasilik": 0.0},
+        {"kelime": "mi找", "baslangic": 62.1, "bitis": 62.5, "olasilik": 0.001},
+        {"kelime": "Audio", "baslangic": 62.5, "bitis": 62.5, "olasilik": 0.0},
+        *[
+            {"kelime": "ay", "baslangic": 62.5, "bitis": 62.5, "olasilik": 0.95}
+            for _ in range(10)
+        ],
+        {"kelime": "Eu", "baslangic": 62.5, "bitis": 62.5, "olasilik": 0.0},
+        # 5) Ghost: 'muςre bir' (Greek ς + p=0.023 -> dropped)
+        {"kelime": "muςre", "baslangic": 80.0, "bitis": 80.5, "olasilik": 0.0},
+        {"kelime": "bir", "baslangic": 80.6, "bitis": 81.2, "olasilik": 0.045},
+        # 6) Ghost: 'hissimı' (p=0.160, isolated -> dropped)
+        {"kelime": "hissimı", "baslangic": 95.0, "bitis": 95.8, "olasilik": 0.160},
+        # 7) Ghost: 'tamam' (p=0.044, isolated -> dropped)
+        {"kelime": "tamam", "baslangic": 110.0, "bitis": 110.7, "olasilik": 0.044},
+        # 8) Valid Kontrol-band phrase with anchor word ('görmedim tamam' avg=0.179, max=0.355 -> survives)
+        {"kelime": "görmedim", "baslangic": 125.0, "bitis": 125.5, "olasilik": 0.355},
+        {"kelime": "tamam", "baslangic": 125.6, "bitis": 126.0, "olasilik": 0.003},
+    ]
+
+    filtered = _filter_whisper_words(words, [], language="tr")
+    kept_tokens = [w["kelime"] for w in filtered]
+
+    for expected in ("burada", "nice", "half", "hp", "push", "stairs", "görmedim"):
+        assert expected in kept_tokens
+    for ghost in ("OWOUיא", "mi找", "shoes", "Audio", "ay", "muςre", "hissimı", "tur"):
+        assert ghost not in kept_tokens
+    # Isolated 110s 'tamam' was dropped, only the 125.6s 'tamam' next to 'görmedim' survived
+    assert [w["baslangic"] for w in filtered if w["kelime"] == "tamam"] == [125.6]
+
+    # End-to-end Rough Cut plan: ghost clusters produce 0 clips & 0 phantom pre-rolls
+    analysis = {
+        "video_adi": "r6s.mov",
+        "video_yolu": str(tmp_path / "r6s.mov"),
+        "video_bilgisi": {"sure_sn": 140.0, "fps": 60.0},
+        "ses_kanallari": {
+            "mikrofon_kanal_no": 2,
+            "oyun_kanal_no": 1,
+            "miks_kanal_no": None,
+            "kanallar": [{}, {}],
+        },
+        "transkript": {"dil": "tr", "kelimeler": words},
+        "oyun_enerji": {"yuzdelikler": {}, "saniye_bazli": []},
+    }
+    with mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_path / "klipTakt.log"):
+        plan = build_rough_cut_plan(analysis, tmp_path / "r6s_plan.json", profile_key="tight")
+
+    assert len(plan["klipler"]) == 3  # 5s callout, 15s 'stairs', 125s 'görmedim tamam'
+    all_reasons = " ".join(c["sebep"] for c in plan["klipler"])
+    assert "OWOU" not in all_reasons
+    assert "hissimı" not in all_reasons
+    assert "muςre" not in all_reasons
+    assert "mi找" not in all_reasons
+
+
+def test_whisper_hallucination_filter_multilingual_script_rules() -> None:
+    # Russian keeps Cyrillic + Latin callouts, rejects Hebrew/CJK
+    ru_words = [
+        {"kelime": "Пушим", "baslangic": 1.0, "bitis": 1.5, "olasilik": 0.92},
+        {"kelime": "push", "baslangic": 1.6, "bitis": 2.0, "olasilik": 0.85},
+        {"kelime": "שלום", "baslangic": 10.0, "bitis": 10.5, "olasilik": 0.10},
+    ]
+    ru_kept = [w["kelime"] for w in _filter_whisper_words(ru_words, [], language="ru")]
+    assert ru_kept == ["Пушим", "push"]
+
+    # Chinese keeps CJK + Latin acronyms, rejects Cyrillic/Hebrew
+    zh_words = [
+        {"kelime": "打中了", "baslangic": 1.0, "bitis": 1.6, "olasilik": 0.91},
+        {"kelime": "GG", "baslangic": 1.7, "bitis": 2.0, "olasilik": 0.88},
+        {"kelime": "привет", "baslangic": 10.0, "bitis": 10.5, "olasilik": 0.10},
+    ]
+    zh_kept = [w["kelime"] for w in _filter_whisper_words(zh_words, [], language="zh")]
+    assert zh_kept == ["打中了", "GG"]

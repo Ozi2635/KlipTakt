@@ -17,7 +17,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-from core.audio_analyzer import silences_to_speech_intervals
+from core.audio_analyzer import ACTIVE_SIGNAL_FLOOR_DB, silences_to_speech_intervals
 from core.cancellation import OperationCancelled, check_cancelled
 from core.gemini_models import (
     DEFAULT_GEMINI_MODEL,
@@ -62,6 +62,9 @@ AGGRESSIVENESS_MERGE_GAP: dict[str, float] = {
     "balanced": 3.5,
     "strict": 2.0,
 }
+
+WINDOW_ANOMALY_TRIGGER_RATIO: float = 0.85
+WINDOW_SOFT_CAP_RATIO: float = 0.78
 
 VALID_DROP_REASONS: tuple[str, ...] = (
     "retake",
@@ -186,6 +189,7 @@ class AIEditSelection:
     windows_processed: int = 0
     windows_kept_failsafe: int = 0
     anomaly_windows_rejected: int = 0
+    window_soft_capped_count: int = 0
     capped_restored_count: int = 0
     engine: str = "ollama"
     last_error: str = ""
@@ -312,20 +316,19 @@ def build_ai_edit_blocks(
     if has_separate_game_track:
         for row in game_seconds:
             sec = int(row["saniye"])
-            is_transient = (
-                float(row.get("transient_delta_db", 0.0)) >= 9.0
-                and float(row.get("peak_100ms_dbfs", -90.0)) >= -26.0
-            )
-            if row.get("aksiyon_piki") or is_transient:
+            peak_db = float(row.get("peak_100ms_dbfs", -90.0))
+            rms_db = float(row.get("rms_dbfs", -90.0))
+            if row.get("aksiyon_piki"):
                 peak_sec_set.add(sec)
-            elif (
-                float(row.get("peak_100ms_dbfs", -90.0)) >= p90_peak
-                or float(row.get("rms_dbfs", -90.0)) >= p90_rms
+            elif peak_db > ACTIVE_SIGNAL_FLOOR_DB and (
+                peak_db >= p90_peak or rms_db >= p90_rms
             ):
                 mid_sec_set.add(sec)
 
-    raw_words = (analysis_data.get("transkript") or {}).get("kelimeler") or []
-    words = _filter_whisper_words(raw_words, [])
+    transcript_info = analysis_data.get("transkript") or {}
+    raw_words = transcript_info.get("kelimeler") or []
+    transcript_lang = str(transcript_info.get("dil") or "auto")
+    words = _filter_whisper_words(raw_words, [], language=transcript_lang)
     words.sort(key=lambda w: (float(w["baslangic"]), float(w["bitis"])))
 
     if words and duration_sec <= 0.0:
@@ -552,11 +555,57 @@ def build_ai_edit_blocks(
     return blocks
 
 
+def _cap_drops_to_ratio(
+    blocks: list[AIEditBlock],
+    dropped_ids: dict[int, str],
+    max_ratio: float,
+) -> tuple[dict[int, str], int]:
+    """Deterministically cap dropped speech duration to <= `max_ratio` of unlocked speech duration.
+    Restores lowest-priority drops first (action:high -> off_topic -> dead_air -> filler -> user_note -> retake).
+    """
+    block_map = {b.block_id: b for b in blocks}
+    clean_drops = {
+        bid: reason
+        for bid, reason in dropped_ids.items()
+        if bid in block_map and not block_map[bid].locked_action and block_map[bid].has_speech
+    }
+
+    unlocked_dur = sum(b.duration_sec for b in blocks if not b.locked_action and b.has_speech)
+    if unlocked_dur <= 0.0:
+        return {}, 0
+
+    max_drop_dur = unlocked_dur * max(0.0, float(max_ratio))
+    dropped_dur = sum(block_map[bid].duration_sec for bid in clean_drops)
+    if dropped_dur <= max_drop_dur + 1e-9:
+        return clean_drops, 0
+
+    def _restore_priority(bid: int) -> tuple[int, int, int, float]:
+        blk = block_map[bid]
+        reason = clean_drops[bid]
+        high_act_first = 0 if blk.action_level == "high" else 1
+        reason_rank = _REASON_RESTORE_ORDER.get(reason, 2)
+        mid_act_first = 0 if blk.action_level == "mid" else 1
+        return (high_act_first, reason_rank, mid_act_first, blk.start_sec)
+
+    restored = 0
+    for bid in sorted(list(clean_drops.keys()), key=_restore_priority):
+        if dropped_dur <= max_drop_dur + 1e-9:
+            break
+        dropped_dur -= block_map[bid].duration_sec
+        del clean_drops[bid]
+        restored += 1
+
+    return clean_drops, restored
+
+
 def _parse_window_drops(
     content_str: str,
     window_blocks: list[AIEditBlock],
 ) -> tuple[dict[int, str], bool]:
-    """Parse LLM JSON response into {block_id: reason}. Returns (drops, rejected_anomaly)."""
+    """Parse LLM JSON response into {block_id: reason}. Returns (drops, was_soft_capped).
+    When a valid response exceeds 85% of unlocked speech duration, deterministically soft-caps
+    the window down to 78% via `_cap_drops_to_ratio` instead of discarding all cuts.
+    """
     cleaned = strip_think_blocks(content_str) or '{"drops": []}'
     parsed = json.loads(cleaned)
     if isinstance(parsed, dict):
@@ -590,10 +639,11 @@ def _parse_window_drops(
         drops[bid] = reason
 
     unlocked_dur = sum(b.duration_sec for b in window_blocks if not b.locked_action and b.has_speech)
-    if unlocked_dur > 0:
+    if unlocked_dur > 0.0:
         dropped_dur = sum(win_map[bid].duration_sec for bid in drops)
-        if (dropped_dur / unlocked_dur) > 0.85:
-            return {}, True
+        if (dropped_dur / unlocked_dur) > WINDOW_ANOMALY_TRIGGER_RATIO:
+            capped_drops, _ = _cap_drops_to_ratio(window_blocks, drops, WINDOW_SOFT_CAP_RATIO)
+            return capped_drops, True
     return drops, False
 
 
@@ -627,47 +677,13 @@ def _enforce_drop_cap(
     dropped_ids: dict[int, str],
     aggressiveness: str,
 ) -> tuple[dict[int, str], int]:
-    """Enforce profile-based maximum drop ratio (light 35%, balanced 55%, strict 75%).
+    """Enforce profile-based maximum drop ratio (light 30%, balanced 50%, strict 70%).
     Restores lowest-priority drops first (action:high first, then off_topic/dead_air/filler,
     retaining retake/user_note drops longest).
     """
     agg_key = aggressiveness if aggressiveness in AGGRESSIVENESS_MAX_DROP else "balanced"
     max_ratio = AGGRESSIVENESS_MAX_DROP[agg_key]
-    block_map = {b.block_id: b for b in blocks}
-
-    # Double-check locked blocks are never in dropped_ids
-    clean_drops = {
-        bid: reason
-        for bid, reason in dropped_ids.items()
-        if bid in block_map and not block_map[bid].locked_action and block_map[bid].has_speech
-    }
-
-    unlocked_dur = sum(b.duration_sec for b in blocks if not b.locked_action and b.has_speech)
-    if unlocked_dur <= 0.0:
-        return {}, 0
-
-    max_drop_dur = unlocked_dur * max_ratio
-    dropped_dur = sum(block_map[bid].duration_sec for bid in clean_drops)
-    if dropped_dur <= max_drop_dur:
-        return clean_drops, 0
-
-    def _restore_priority(bid: int) -> tuple[int, int, int, float]:
-        blk = block_map[bid]
-        reason = clean_drops[bid]
-        high_act_first = 0 if blk.action_level == "high" else 1
-        reason_rank = _REASON_RESTORE_ORDER.get(reason, 2)
-        mid_act_first = 0 if blk.action_level == "mid" else 1
-        return (high_act_first, reason_rank, mid_act_first, blk.start_sec)
-
-    restored = 0
-    for bid in sorted(list(clean_drops.keys()), key=_restore_priority):
-        if dropped_dur <= max_drop_dur:
-            break
-        dropped_dur -= block_map[bid].duration_sec
-        del clean_drops[bid]
-        restored += 1
-
-    return clean_drops, restored
+    return _cap_drops_to_ratio(blocks, dropped_ids, max_ratio)
 
 
 def _apply_dialogue_island_guard(
@@ -917,6 +933,7 @@ def _finalize_selection(
     windows_processed: int,
     windows_kept_failsafe: int,
     anomaly_windows_rejected: int,
+    window_soft_capped_count: int = 0,
     last_error: str = "",
     edit_note: str = "",
 ) -> AIEditSelection:
@@ -927,7 +944,8 @@ def _finalize_selection(
     _log_ai_edit(
         f"done engine={engine} agg={aggressiveness} blocks={len(blocks)} "
         f"drops={len(final_drops)} win_ok={windows_processed}/{windows_total} "
-        f"failsafe={windows_kept_failsafe} anomaly={anomaly_windows_rejected} restored={restored}"
+        f"failsafe={windows_kept_failsafe} anomaly={anomaly_windows_rejected} "
+        f"soft_cap={window_soft_capped_count} restored={restored}"
     )
     return AIEditSelection(
         blocks=blocks,
@@ -936,6 +954,7 @@ def _finalize_selection(
         windows_processed=windows_processed,
         windows_kept_failsafe=windows_kept_failsafe,
         anomaly_windows_rejected=anomaly_windows_rejected,
+        window_soft_capped_count=window_soft_capped_count,
         capped_restored_count=restored,
         engine=engine,
         last_error=last_error,
@@ -963,6 +982,7 @@ def select_drops_ollama(
     windows_processed = 0
     windows_kept_failsafe = 0
     anomaly_rejected = 0
+    window_soft_capped = 0
     ollama_options = build_ollama_options(vram_gb=vram_gb)
     did_attempt = False
 
@@ -1001,7 +1021,7 @@ def select_drops_ollama(
                 check_cancelled("ai_edit_ollama")
                 resp_data = json.loads(raw_body)
                 content_str = (resp_data.get("message") or {}).get("content") or '{"drops": []}'
-                drops, is_anomaly = _parse_window_drops(content_str, win_blocks)
+                drops, was_soft_capped = _parse_window_drops(content_str, win_blocks)
             except OperationCancelled:
                 raise
             except TimeoutError:
@@ -1022,13 +1042,14 @@ def select_drops_ollama(
                     progress_callback((w_idx + 1) / len(windows))
                 continue
 
-            if is_anomaly:
-                anomaly_rejected += 1
-                _log_ai_edit(f"ollama_anomaly_reject win={w_idx + 1}/{len(windows)}")
-            else:
-                windows_processed += 1
-                for blk in win_blocks:
-                    votes_by_id[blk.block_id].append(drops.get(blk.block_id))
+            if was_soft_capped:
+                window_soft_capped += 1
+                _log_ai_edit(
+                    f"ollama_window_soft_cap win={w_idx + 1}/{len(windows)} kept_drops={len(drops)}"
+                )
+            windows_processed += 1
+            for blk in win_blocks:
+                votes_by_id[blk.block_id].append(drops.get(blk.block_id))
 
             if progress_callback is not None:
                 progress_callback((w_idx + 1) / len(windows))
@@ -1045,6 +1066,7 @@ def select_drops_ollama(
         windows_processed=windows_processed,
         windows_kept_failsafe=windows_kept_failsafe,
         anomaly_windows_rejected=anomaly_rejected,
+        window_soft_capped_count=window_soft_capped,
         edit_note=edit_note,
     )
 
@@ -1101,6 +1123,7 @@ def select_drops_gemini(
     windows_processed = 0
     windows_kept_failsafe = 0
     anomaly_rejected = 0
+    window_soft_capped = 0
     last_error = ""
     saw_quota_error = False
 
@@ -1193,7 +1216,7 @@ def select_drops_gemini(
         _log_ai_edit(f"gemini_ok model={succeeded_model} win={w_idx + 1}/{len(windows)}")
 
         try:
-            drops, is_anomaly = _parse_window_drops((response.text or '{"drops": []}').strip(), win_blocks)
+            drops, was_soft_capped = _parse_window_drops((response.text or '{"drops": []}').strip(), win_blocks)
         except (json.JSONDecodeError, ValueError) as exc:
             windows_kept_failsafe += 1
             last_error = f"Gemini invalid JSON on window {w_idx + 1}/{len(windows)}: {exc}"
@@ -1202,13 +1225,14 @@ def select_drops_gemini(
                 progress_callback((w_idx + 1) / len(windows))
             continue
 
-        if is_anomaly:
-            anomaly_rejected += 1
-            _log_ai_edit(f"gemini_anomaly_reject win={w_idx + 1}/{len(windows)}")
-        else:
-            windows_processed += 1
-            for blk in win_blocks:
-                votes_by_id[blk.block_id].append(drops.get(blk.block_id))
+        if was_soft_capped:
+            window_soft_capped += 1
+            _log_ai_edit(
+                f"gemini_window_soft_cap win={w_idx + 1}/{len(windows)} kept_drops={len(drops)}"
+            )
+        windows_processed += 1
+        for blk in win_blocks:
+            votes_by_id[blk.block_id].append(drops.get(blk.block_id))
 
         if progress_callback is not None:
             progress_callback((w_idx + 1) / len(windows))
@@ -1230,6 +1254,7 @@ def select_drops_gemini(
         windows_processed=windows_processed,
         windows_kept_failsafe=windows_kept_failsafe,
         anomaly_windows_rejected=anomaly_rejected,
+        window_soft_capped_count=window_soft_capped,
         last_error=last_error,
         edit_note=edit_note,
     )
@@ -1496,6 +1521,7 @@ def build_ai_edit_plan(
             "windows_processed": selection.windows_processed,
             "windows_kept_failsafe": selection.windows_kept_failsafe,
             "anomaly_windows_rejected": selection.anomaly_windows_rejected,
+            "window_soft_capped_count": selection.window_soft_capped_count,
             "capped_restored_count": selection.capped_restored_count,
             "last_error": selection.last_error,
         },

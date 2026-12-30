@@ -323,36 +323,180 @@ def _compute_keep_zones(
     return keep
 
 
+_LATIN_SCRIPT_LANGS: frozenset[str] = frozenset(
+    {
+        "tr", "en", "de", "fr", "es", "it", "pt", "nl", "pl", "sv", "no", "da",
+        "fi", "cs", "ro", "hu", "az", "id", "vi", "sk", "hr", "sl", "et", "lv",
+        "lt", "ca", "gl", "eu", "ms", "tl", "af", "sq", "bs", "is", "mt", "cy",
+    }
+)
+_CYRILLIC_SCRIPT_LANGS: frozenset[str] = frozenset({"ru", "uk", "bg", "sr", "be", "kk", "mk"})
+_CJK_SCRIPT_LANGS: frozenset[str] = frozenset({"zh", "ja", "ko"})
+
+_HALLUCINATION_CLUSTER_GAP_SEC: float = 2.5
+_HALLUCINATION_ZERO_DUR_SEC: float = 0.015
+_HALLUCINATION_LOW_AVG_PROB: float = 0.18
+_HALLUCINATION_ANCHOR_MAX_PROB: float = 0.35
+_HALLUCINATION_TAINTED_AVG_PROB: float = 0.25
+_HALLUCINATION_TAINTED_RATIO: float = 0.40
+_HALLUCINATION_STRETCHED_WORD_SEC: float = 2.5
+_HALLUCINATION_STRETCHED_WORD_PROB: float = 0.30
+
+
+def _is_latin_alpha(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x0041 <= cp <= 0x007A) or (0x00C0 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF)
+
+
+def _is_cyrillic_alpha(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x0400 <= cp <= 0x052F
+
+
+def _is_cjk_alpha(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        (0x3040 <= cp <= 0x30FF)
+        or (0x3400 <= cp <= 0x4DBF)
+        or (0x4E00 <= cp <= 0x9FFF)
+        or (0xAC00 <= cp <= 0xD7AF)
+    )
+
+
+def _has_foreign_script(word: str, language: str) -> bool:
+    """Return True if `word` contains alphabetic characters outside the expected script family.
+    Latin gaming callouts (e.g. 'half hp', 'nice', 'stairs', 'push') are always permitted.
+    When `language` is empty or 'auto', returns False to preserve multilingual transcripts.
+    """
+    lang = (language or "").strip().lower().split("-")[0].split("_")[0]
+    if not lang or lang == "auto":
+        return False
+    in_latin = lang in _LATIN_SCRIPT_LANGS
+    in_cyrillic = lang in _CYRILLIC_SCRIPT_LANGS
+    in_cjk = lang in _CJK_SCRIPT_LANGS
+    if not (in_latin or in_cyrillic or in_cjk):
+        return False
+
+    for ch in str(word or ""):
+        if not ch.isalpha():
+            continue
+        if in_latin:
+            if not _is_latin_alpha(ch):
+                return True
+        elif in_cyrillic:
+            if not (_is_cyrillic_alpha(ch) or _is_latin_alpha(ch)):
+                return True
+        elif in_cjk:
+            if not (_is_cjk_alpha(ch) or _is_latin_alpha(ch)):
+                return True
+    return False
+
+
 def _filter_whisper_words(
     words: list[dict[str, Any]],
     drop_zones: list[tuple[float, float, str, str]],
+    language: str = "auto",
 ) -> list[dict[str, Any]]:
-    """Remove hallucination repetition loops and isolated low-confidence single-character noise."""
+    """Remove Whisper hallucinations (foreign-script gibberish, zero-duration repetition loops,
+    ultra-low-confidence ghost clusters without anchor words, stretched single-word ghosts),
+    collapse normal repetition loops, and filter isolated low-confidence 1-char noise.
+    """
     candidates = [
         w for w in words if not _in_drop_zone(0.5 * (w["baslangic"] + w["bitis"]), drop_zones)
     ]
+    if not candidates:
+        return []
+
+    # Group into local temporal clusters so ghost checks never chop individual words out of real sentences
+    clusters: list[list[dict[str, Any]]] = []
+    for w in candidates:
+        w_start = float(w["baslangic"])
+        if not clusters or (w_start - float(clusters[-1][-1]["bitis"])) > _HALLUCINATION_CLUSTER_GAP_SEC:
+            clusters.append([w])
+        else:
+            clusters[-1].append(w)
 
     deduped: list[dict[str, Any]] = []
-    n = len(candidates)
-    i = 0
-    while i < n:
-        tok = _clean_token(candidates[i]["kelime"])
-        if not tok:
-            i += 1
-            continue
-        j = i + 1
-        while (
-            j < n
-            and _clean_token(candidates[j]["kelime"]) == tok
-            and (candidates[j]["baslangic"] - candidates[i]["baslangic"]) <= 6.0
-        ):
-            j += 1
-        if (j - i) >= 4:
-            deduped.extend(candidates[i : i + 2])
+    for cl in clusters:
+        n_cl = len(cl)
+        foreign_flags = [_has_foreign_script(str(w.get("kelime", "")), language) for w in cl]
+        foreign_cnt = sum(1 for f in foreign_flags if f)
+
+        # Collapse >=4 consecutive repetitions; drop zero-duration collapsed loops completely (0 copies)
+        zero_loop_indices: set[int] = set()
+        normal_loop_drop_indices: set[int] = set()
+        i = 0
+        while i < n_cl:
+            tok = _clean_token(str(cl[i].get("kelime", "")))
+            if not tok:
+                i += 1
+                continue
+            j = i + 1
+            while (
+                j < n_cl
+                and _clean_token(str(cl[j].get("kelime", ""))) == tok
+                and (float(cl[j]["baslangic"]) - float(cl[i]["baslangic"])) <= 6.0
+            ):
+                j += 1
+            run_len = j - i
+            if run_len >= 4:
+                span = float(cl[j - 1]["bitis"]) - float(cl[i]["baslangic"])
+                zero_cnt = sum(
+                    1
+                    for k in range(i, j)
+                    if (float(cl[k]["bitis"]) - float(cl[k]["baslangic"])) <= _HALLUCINATION_ZERO_DUR_SEC
+                )
+                if span <= 0.15 or (zero_cnt / run_len) >= 0.75:
+                    zero_loop_indices.update(range(i, j))
+                else:
+                    # Normal-duration human repetition (e.g. laughter "ha ha ha ha ha"): keep first 2 copies
+                    normal_loop_drop_indices.update(range(i + 2, j))
             i = j
-        else:
-            deduped.append(candidates[i])
-            i += 1
+
+        surviving: list[dict[str, Any]] = []
+        for idx, w in enumerate(cl):
+            if foreign_flags[idx] or idx in zero_loop_indices or idx in normal_loop_drop_indices:
+                continue
+            if not _clean_token(str(w.get("kelime", ""))):
+                continue
+            surviving.append(w)
+
+        if not surviving:
+            continue
+
+        tainted_cnt = foreign_cnt + len(zero_loop_indices)
+        tainted = tainted_cnt > 0
+        probs = [float(w.get("olasilik", 0.0)) for w in surviving]
+        avg_prob = sum(probs) / len(probs)
+        max_prob = max(probs)
+        pos_dur_probs = [
+            float(w.get("olasilik", 0.0))
+            for w in surviving
+            if (float(w["bitis"]) - float(w["baslangic"])) > _HALLUCINATION_ZERO_DUR_SEC
+        ]
+
+        # 1) Heavily contaminated cluster (>=40% foreign-script / zero-duration loop tokens)
+        if tainted and (tainted_cnt / float(n_cl)) >= _HALLUCINATION_TAINTED_RATIO:
+            continue
+        # 2) Tainted cluster whose surviving tokens lack reliable positive-duration speech
+        if tainted and (
+            avg_prob < _HALLUCINATION_TAINTED_AVG_PROB
+            or (pos_dur_probs and (sum(pos_dur_probs) / len(pos_dur_probs)) < _HALLUCINATION_LOW_AVG_PROB)
+            or (len(surviving) <= 2 and max_prob < _HALLUCINATION_ANCHOR_MAX_PROB)
+        ):
+            continue
+        # 3) Ultra-low-confidence ghost cluster with no real anchor word (preserves Kontrol 0.25-0.55)
+        if avg_prob < _HALLUCINATION_LOW_AVG_PROB and max_prob < _HALLUCINATION_ANCHOR_MAX_PROB:
+            continue
+        # 4) Single stretched low-confidence ghost word (e.g. breath stretched across >=2.5s)
+        if (
+            len(surviving) == 1
+            and (float(surviving[0]["bitis"]) - float(surviving[0]["baslangic"])) >= _HALLUCINATION_STRETCHED_WORD_SEC
+            and probs[0] < _HALLUCINATION_STRETCHED_WORD_PROB
+        ):
+            continue
+
+        deduped.extend(surviving)
 
     cleaned: list[dict[str, Any]] = []
     for k, w in enumerate(deduped):
@@ -795,7 +939,12 @@ def build_rough_cut_plan(
     }
 
     keep_zones = _compute_keep_zones(duration_sec, active_drops)
-    clean_words = _filter_whisper_words(analysis_data["transkript"]["kelimeler"], active_drops)
+    transcript_lang = str((analysis_data.get("transkript") or {}).get("dil") or "auto")
+    clean_words = _filter_whisper_words(
+        analysis_data["transkript"]["kelimeler"],
+        active_drops,
+        language=transcript_lang,
+    )
     has_transcript_words = bool(clean_words)
 
     clips: list[dict[str, Any]] = []

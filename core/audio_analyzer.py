@@ -596,11 +596,19 @@ def merge_speech_activity_union(
     }
 
 
+ACTIVE_SIGNAL_FLOOR_DB: float = -75.0
+ACTION_TRANSIENT_DELTA_DB: float = 9.0
+ACTION_PROMINENCE_DB: float = 10.0
+
+
 def analyze_action_peaks(
     audio_array: np.ndarray,
     sample_rate: int = 16000,
 ) -> dict[str, Any]:
-    """Per-second RMS dBFS and 100ms sub-window peak energy analyzer for game/desktop audio."""
+    """Per-second RMS dBFS and 100ms sub-window peak energy analyzer for game/desktop audio.
+    Uses channel-relative adaptive thresholds computed over active (> -75 dBFS) seconds so
+    quiet game tracks and loud FPS tracks both trigger accurately while dead/flat tracks stay silent.
+    """
     total_secs = int(math.ceil(len(audio_array) / float(sample_rate)))
     if total_secs == 0:
         return {"yuzdelikler": {}, "esikler": {}, "aksiyon_saniye_sayisi": 0, "saniye_bazli": []}
@@ -641,8 +649,23 @@ def analyze_action_peaks(
         },
     }
 
-    peak_thresh = round(max(percentiles["peak_100ms_dbfs"]["p90"], -30.0), 2)
-    rms_thresh = round(max(percentiles["rms_dbfs"]["p90"], -36.0), 2)
+    active_mask = peak_arr > ACTIVE_SIGNAL_FLOOR_DB
+    if bool(np.any(active_mask)):
+        act_peaks = peak_arr[active_mask]
+        act_rms = rms_arr[active_mask]
+        act_p50 = float(np.percentile(act_peaks, 50))
+        act_p95 = float(np.percentile(act_peaks, 95))
+        act_p98 = float(np.percentile(act_peaks, 98))
+        act_r50 = float(np.percentile(act_rms, 50))
+        act_r98 = float(np.percentile(act_rms, 98))
+
+        peak_thresh = round(max(act_p98, act_p50 + ACTION_PROMINENCE_DB), 2)
+        rms_thresh = round(max(act_r98, act_r50 + ACTION_PROMINENCE_DB), 2)
+        transient_floor = round(max(act_p95, ACTIVE_SIGNAL_FLOOR_DB + 5.0), 2)
+    else:
+        peak_thresh = ACTIVE_SIGNAL_FLOOR_DB
+        rms_thresh = ACTIVE_SIGNAL_FLOOR_DB
+        transient_floor = ACTIVE_SIGNAL_FLOOR_DB
 
     per_second: list[dict[str, Any]] = []
     action_count = 0
@@ -651,8 +674,13 @@ def analyze_action_peaks(
         hi = min(total_secs, sec + 8)
         base_db = round(float(np.median(rms_arr[lo:hi])), 2)
         delta_db = round(float(p_db - base_db), 2)
-        is_transient = (delta_db >= 9.0) and (p_db >= -26.0)
-        is_peak = (p_db >= peak_thresh) or (r_db >= rms_thresh) or is_transient
+        has_signal = p_db > ACTIVE_SIGNAL_FLOOR_DB
+        is_transient = (
+            has_signal
+            and (delta_db >= ACTION_TRANSIENT_DELTA_DB)
+            and (p_db >= transient_floor)
+        )
+        is_peak = has_signal and ((p_db >= peak_thresh) or (r_db >= rms_thresh) or is_transient)
         if is_peak:
             action_count += 1
         per_second.append(
@@ -669,7 +697,12 @@ def analyze_action_peaks(
 
     return {
         "yuzdelikler": percentiles,
-        "esikler": {"peak_100ms_dbfs": peak_thresh, "rms_dbfs": rms_thresh},
+        "esikler": {
+            "peak_100ms_dbfs": peak_thresh,
+            "rms_dbfs": rms_thresh,
+            "transient_peak_floor_dbfs": transient_floor,
+            "active_signal_floor_dbfs": ACTIVE_SIGNAL_FLOOR_DB,
+        },
         "aksiyon_saniye_sayisi": action_count,
         "saniye_bazli": per_second,
     }

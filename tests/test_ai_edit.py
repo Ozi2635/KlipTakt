@@ -19,10 +19,12 @@ from core.gemini_models import (
 from core.ai_edit import (
     AIEditBlock,
     AIEditSelection,
+    WINDOW_SOFT_CAP_RATIO,
     _SYSTEM_PROMPT,
     _apply_dialogue_island_guard,
     _build_window_prompt,
     _enforce_drop_cap,
+    _parse_window_drops,
     _resolve_overlap_votes,
     build_ai_edit_blocks,
     build_ai_edit_plan,
@@ -223,33 +225,114 @@ def test_drop_cap_profiles_and_priority_restore() -> None:
     assert strict_restored >= 2
 
 
-def test_window_anomaly_rejection_and_failsafe_timeout_and_json_error() -> None:
+def test_window_soft_cap_and_failsafe_timeout_and_json_error(tmp_path: Path) -> None:
     blocks = [
         AIEditBlock(i, (i - 1) * 6.0, i * 6.0, f"text {i}", 12)
         for i in range(1, 11)
     ]
-    # Window 1 tries to drop 9/10 blocks (90% > 85%) -> rejected
+    # Window 1 tries to drop 9/10 blocks (90% > 85%) -> soft-capped instead of discarded to 0 cuts
     anomaly_resp = {
         "message": {"content": json.dumps({"drops": [{"id": i, "reason": "filler"} for i in range(1, 10)]})}
     }
-    with mock.patch("urllib.request.urlopen", return_value=_fake_http_response(anomaly_resp)):
+    tmp_log = tmp_path / "klipTakt.log"
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch("urllib.request.urlopen", return_value=_fake_http_response(anomaly_resp)),
+    ):
         sel_anom = select_drops_ollama(blocks, aggressiveness="strict", window_size=35)
-    assert sel_anom.anomaly_windows_rejected == 1
-    assert sel_anom.windows_processed == 0
-    assert sel_anom.dropped_ids == {}
+    assert sel_anom.anomaly_windows_rejected == 0
+    assert sel_anom.window_soft_capped_count == 1
+    assert sel_anom.windows_processed == 1
+    assert len(sel_anom.dropped_ids) > 0
+    assert len(sel_anom.dropped_ids) <= 7  # <= 70% strict global cap (and <= 78% window cap)
+    assert "ollama_window_soft_cap" in tmp_log.read_text(encoding="utf-8")
 
     # Timeout -> fail-safe keep
-    with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")),
+    ):
         sel_to = select_drops_ollama(blocks, window_size=35)
     assert sel_to.windows_kept_failsafe == 1
     assert sel_to.dropped_ids == {}
 
     # Invalid JSON -> fail-safe keep
     bad_json_resp = {"message": {"content": "{not valid json"}}
-    with mock.patch("urllib.request.urlopen", return_value=_fake_http_response(bad_json_resp)):
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch("urllib.request.urlopen", return_value=_fake_http_response(bad_json_resp)),
+    ):
         sel_bad = select_drops_ollama(blocks, window_size=35)
     assert sel_bad.windows_kept_failsafe == 1
     assert sel_bad.dropped_ids == {}
+
+
+def test_window_soft_cap_restores_by_priority_for_ollama_and_gemini(tmp_path: Path) -> None:
+    """Direct _parse_window_drops + Gemini soft-cap verification:
+    When 10/10 (100%) blocks are marked for drop, restores lowest-priority blocks first
+    (action:high -> off_topic -> dead_air -> filler -> user_note -> retake) until <= 78%,
+    keeping high-priority retake/user_note/filler drops intact without discarding the window.
+    """
+    blocks = [
+        AIEditBlock(1, 0.0, 10.0, "Giris selami burasi onemli.", 6, action_level="high"),
+        AIEditBlock(2, 10.0, 20.0, "Yan konu sohbeti uzun.", 6),
+        AIEditBlock(3, 20.0, 30.0, "Sessiz bekleme anlari.", 6),
+        AIEditBlock(4, 30.0, 40.0, "Eh yani kem kum.", 6),
+        AIEditBlock(5, 40.0, 50.0, "Kullanici notu cikart.", 6),
+        AIEditBlock(6, 50.0, 60.0, "Tekrar basladim cumleye.", 6),
+        AIEditBlock(7, 60.0, 70.0, "Tekrar basladim ikinci.", 6),
+        AIEditBlock(8, 70.0, 80.0, "Tekrar basladim ucuncu.", 6),
+        AIEditBlock(9, 80.0, 90.0, "Tekrar basladim dorduncu.", 6),
+        AIEditBlock(10, 90.0, 100.0, "Kapanis cumlesi son bolum.", 6),
+    ]
+    payload_100 = json.dumps(
+        {
+            "drops": [
+                {"id": 1, "reason": "retake"},     # action:high -> restored 1st
+                {"id": 2, "reason": "off_topic"},  # restored 2nd
+                {"id": 3, "reason": "dead_air"},   # restored 3rd (now 7/10 = 70% <= 78%)
+                {"id": 4, "reason": "filler"},
+                {"id": 5, "reason": "user_note"},
+                {"id": 6, "reason": "retake"},
+                {"id": 7, "reason": "retake"},
+                {"id": 8, "reason": "retake"},
+                {"id": 9, "reason": "retake"},
+                {"id": 10, "reason": "retake"},
+            ]
+        }
+    )
+
+    capped, was_soft_capped = _parse_window_drops(payload_100, blocks)
+    assert was_soft_capped is True
+    assert len(capped) == 7
+    assert (len(capped) * 10.0) / 100.0 <= WINDOW_SOFT_CAP_RATIO
+    assert 1 not in capped and 2 not in capped and 3 not in capped
+    assert capped[4] == "filler" and capped[5] == "user_note" and capped[6] == "retake"
+
+    # Verify Gemini path also soft-caps without discarding the window
+    def _gen_100(_model, _contents, _config):
+        resp = mock.MagicMock()
+        resp.text = payload_100
+        return resp
+
+    tmp_log = tmp_path / "klipTakt.log"
+    with (
+        mock.patch.object(log_utils, "DIAG_LOG_PATH", tmp_log),
+        mock.patch.dict(sys.modules, _make_fake_gemini_modules(_gen_100)),
+    ):
+        sel_gem = select_drops_gemini(
+            blocks,
+            api_key="test-key",
+            aggressiveness="strict",
+            rate_limit_wait_sec=0.0,
+        )
+
+    assert sel_gem.windows_processed == 1
+    assert sel_gem.anomaly_windows_rejected == 0
+    assert sel_gem.window_soft_capped_count == 1
+    assert 1 not in sel_gem.dropped_ids and 2 not in sel_gem.dropped_ids and 3 not in sel_gem.dropped_ids
+    assert sel_gem.dropped_ids.get(6) == "retake"
+    assert "gemini_window_soft_cap" in tmp_log.read_text(encoding="utf-8")
 
 
 def test_build_ai_edit_plan_merge_cut_and_disable_modes(tmp_path: Path) -> None:
@@ -1001,3 +1084,99 @@ def test_ollama_v141_payload_hardening_think_num_ctx_keep_alive_and_strip() -> N
     assert payloads_6gb[0]["options"]["num_ctx"] == 8192
     assert payloads_6gb[0]["think"] is False
     assert payloads_6gb[1]["keep_alive"] == 0
+
+
+def test_adaptive_action_peaks_quiet_game_loud_fps_dead_and_flat_tracks(tmp_path: Path) -> None:
+    """Adaptive action detection works on quiet game tracks (all < -30 dBFS like War Thunder P61-A),
+    preserves sharp loud FPS peaks (R6S) without bloating on footsteps, ignores dead/flat tracks,
+    and acts as the single source of truth for ai_edit LOCKED: GAME ACTION blocks.
+    """
+    sr = 16000
+    dur = 60
+    t = np.linspace(0, dur, dur * sr, endpoint=False, dtype=np.float32)
+
+    # 1) Quiet War Thunder track: -52 dBFS cruise baseline + -38 dBFS combat bursts (ENTIRE track < -30 dBFS!)
+    amp_base_quiet = 10.0 ** (-52.0 / 20.0) * np.sqrt(2.0)
+    amp_burst_quiet = 10.0 ** (-37.0 / 20.0) * np.sqrt(2.0)
+    quiet_game = amp_base_quiet * np.sin(2.0 * np.pi * 110.0 * t)
+    for sec in (20, 45):
+        quiet_game[sec * sr : sec * sr + int(0.35 * sr)] = amp_burst_quiet * np.sin(
+            2.0 * np.pi * 440.0 * t[: int(0.35 * sr)]
+        )
+    q_energy = analyze_action_peaks(quiet_game, sample_rate=sr)
+    assert q_energy["saniye_bazli"][20]["peak_100ms_dbfs"] < -30.0
+    assert q_energy["saniye_bazli"][20]["aksiyon_piki"] is True
+    assert q_energy["saniye_bazli"][45]["aksiyon_piki"] is True
+    assert q_energy["saniye_bazli"][10]["aksiyon_piki"] is False
+    assert q_energy["aksiyon_saniye_sayisi"] == 2
+
+    # Verify build_ai_edit_blocks produces LOCKED: GAME ACTION from quiet track peaks
+    vid = tmp_path / "quiet_wt.mov"
+    words = _make_words(0.0, 6, step=0.45)
+    analysis_q = {
+        "video_adi": vid.name,
+        "video_yolu": str(vid),
+        "video_bilgisi": {"sure_sn": float(dur), "fps": 60.0},
+        "ses_kanallari": {
+            "mikrofon_kanal_no": 2,
+            "oyun_kanal_no": 1,
+            "ikincil_konusma_kanal_no": None,
+            "miks_kanal_no": None,
+            "kanallar": [{"kanal_no": 1}, {"kanal_no": 2}],
+        },
+        "transkript": {"dil": "tr", "kelimeler": words, "segmentler": []},
+        "oyun_enerji": q_energy,
+    }
+    q_blocks = build_ai_edit_blocks(analysis_q)
+    locked_q = [b for b in q_blocks if b.locked_action]
+    assert len(locked_q) == 2
+
+    # 2) Loud R6S-style track: -46 dBFS ambience + mild -41 dBFS footsteps + -18 dBFS explosion
+    amp_amb = 10.0 ** (-46.0 / 20.0) * np.sqrt(2.0)
+    amp_step = 10.0 ** (-41.0 / 20.0) * np.sqrt(2.0)
+    amp_boom = 10.0 ** (-18.0 / 20.0) * np.sqrt(2.0)
+    fps_game = amp_amb * np.sin(2.0 * np.pi * 100.0 * t)
+    for sec in range(5, 15):
+        fps_game[sec * sr : sec * sr + int(0.3 * sr)] = amp_step * np.sin(
+            2.0 * np.pi * 200.0 * t[: int(0.3 * sr)]
+        )
+    fps_game[35 * sr : 35 * sr + int(0.4 * sr)] = amp_boom * np.sin(
+        2.0 * np.pi * 320.0 * t[: int(0.4 * sr)]
+    )
+    fps_energy = analyze_action_peaks(fps_game, sample_rate=sr)
+    assert fps_energy["saniye_bazli"][35]["aksiyon_piki"] is True
+    assert all(not fps_energy["saniye_bazli"][s]["aksiyon_piki"] for s in range(5, 15))
+    assert fps_energy["aksiyon_saniye_sayisi"] == 1
+
+    # 3) Dead silent (-85 dBFS) and flat constant hum (-50 dBFS) produce 0 action peaks
+    dead_track = (10.0 ** (-85.0 / 20.0)) * np.sin(2.0 * np.pi * 60.0 * t)
+    flat_track = (10.0 ** (-50.0 / 20.0)) * np.sin(2.0 * np.pi * 120.0 * t)
+    assert analyze_action_peaks(dead_track, sample_rate=sr)["aksiyon_saniye_sayisi"] == 0
+    assert analyze_action_peaks(flat_track, sample_rate=sr)["aksiyon_saniye_sayisi"] == 0
+
+    # 4) Single source of truth: build_ai_edit_blocks trusts audio_analyzer's aksiyon_piki flag
+    analysis_sot = _make_analysis(vid, 30.0, words, mic_track=2, game_track=1, peak_secs=set())
+    analysis_sot["oyun_enerji"]["saniye_bazli"][20]["transient_delta_db"] = 14.0
+    analysis_sot["oyun_enerji"]["saniye_bazli"][20]["peak_100ms_dbfs"] = -18.0
+    analysis_sot["oyun_enerji"]["saniye_bazli"][20]["aksiyon_piki"] = False
+    sot_blocks = build_ai_edit_blocks(analysis_sot)
+    assert not any(b.locked_action for b in sot_blocks)
+
+
+def test_ai_edit_blocks_filter_whisper_hallucinations(tmp_path: Path) -> None:
+    vid = tmp_path / "r6s_ai.mov"
+    words = [
+        {"kelime": "Merhaba", "baslangic": 2.0, "bitis": 2.5, "olasilik": 0.96},
+        {"kelime": "half", "baslangic": 2.6, "bitis": 2.9, "olasilik": 0.88},
+        {"kelime": "hp", "baslangic": 3.0, "bitis": 3.3, "olasilik": 0.84},
+        # Ghost clusters that must never become AI Edit blocks
+        {"kelime": "OWOUיא", "baslangic": 15.0, "bitis": 20.0, "olasilik": 0.0},
+        {"kelime": "muςre", "baslangic": 30.0, "bitis": 30.5, "olasilik": 0.0},
+        {"kelime": "bir", "baslangic": 30.6, "bitis": 31.0, "olasilik": 0.04},
+        {"kelime": "hissimı", "baslangic": 45.0, "bitis": 45.6, "olasilik": 0.16},
+        {"kelime": "tamam", "baslangic": 60.0, "bitis": 60.5, "olasilik": 0.044},
+    ]
+    analysis = _make_analysis(vid, 70.0, words, mic_track=2, game_track=1)
+    blocks = build_ai_edit_blocks(analysis)
+    assert len(blocks) == 1
+    assert "Merhaba half hp" in blocks[0].text
